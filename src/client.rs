@@ -466,7 +466,7 @@ impl CoordinatorClient {
             auth: Some(auth),
         };
         sign_sign_request(&mut sign_req, &self.cfg.node_signing_key)
-            .context("failed to sign SignRequest with relay Ed25519 key")?;
+            .context("failed to sign SignRequest with relay identity key")?;
         Ok(sign_req)
     }
 
@@ -560,7 +560,7 @@ impl CoordinatorClient {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no coordinator servers available")))
     }
 
-    /// Packages, cryptographically signs end-to-end with the relay's Ed25519 private key,
+    /// Packages, cryptographically signs end-to-end with the relay's identity private key,
     /// and dispatches a `SignRequest` to configured `sshcast-server` endpoints with failover.
     pub async fn sign_challenge(
         &self,

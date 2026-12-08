@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ed25519_dalek::SigningKey;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
@@ -9,7 +8,7 @@ use prost::Message;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use sshcast_proto::bundle::decode_user_cert_token;
-use sshcast_proto::crypto::{create_node_auth, verify_user_cert};
+use sshcast_proto::crypto::{create_node_auth, verify_user_cert, IdentitySigningKey};
 use sshcast_proto::v1::{NodeGrant, UserCert};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -118,7 +117,7 @@ where
 pub async fn renew_user_cert_http(
     operator_url: &str,
     grant: &NodeGrant,
-    node_signing_key: &SigningKey,
+    node_signing_key: &IdentitySigningKey,
 ) -> Result<UserCert> {
     // Strip user_cert before calling create_node_auth so verify_node_grant on the operator
     // does not reject an expired UserCert during dormant renewal.

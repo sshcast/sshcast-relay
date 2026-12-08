@@ -25,7 +25,7 @@ struct Cli {
 enum Commands {
     /// Enroll this Linux host using a Base64 enrollment bundle from `sshcast-client grant-relay`
     Init {
-        /// Compact enrollment bundle token (`sc1_<base64>`)
+        /// Compact enrollment bundle token (`sc2_<base64>` or legacy `sc1_<base64>`)
         #[arg(long)]
         bundle: String,
 
@@ -250,8 +250,9 @@ async fn main() -> Result<()> {
             );
             println!("  User ID:         {}", user_cert.user_id);
             println!(
-                "  Operator Pubkey: sc_op_pub_{}",
-                hex::encode(&user_cert.operator_pubkey)
+                "  Operator Pubkey: {}",
+                sshcast_proto::crypto::format_operator_pubkey_token(&user_cert.operator_pubkey)
+                    .unwrap_or_else(|_| format!("hex:{}", hex::encode(&user_cert.operator_pubkey)))
             );
             Ok(())
         }

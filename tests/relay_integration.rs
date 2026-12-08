@@ -1,11 +1,10 @@
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
-use ed25519_dalek::SigningKey;
 use prost::Message as _;
 use sshcast_proto::bundle::{encode_user_cert_token, EnrollmentBundle};
 use sshcast_proto::crypto::{
     derive_user_id, sign_node_grant, sign_user_cert, verify_node_auth, verify_sign_request,
-    DEFAULT_MAX_CLOCK_SKEW_MS,
+    IdentitySigningKey, DEFAULT_MAX_CLOCK_SKEW_MS,
 };
 use sshcast_proto::v1::sshcast_service_server::{SshcastService, SshcastServiceServer};
 use sshcast_proto::v1::{
@@ -118,8 +117,8 @@ fn test_proc_inspector_6_level_ancestry_and_stat_parsing() {
 #[test]
 fn test_init_bundle_writes_config_and_conditional_systemd_units() {
     let tmp = TempDir::new().unwrap();
-    let user_sk = SigningKey::from_bytes(&[0x11; 32]);
-    let relay_sk = SigningKey::from_bytes(&[0x22; 32]);
+    let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x11; 48]);
+    let relay_sk = IdentitySigningKey::from_v2_master_seed(&[0x22; 48]);
 
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -131,7 +130,7 @@ fn test_init_bundle_writes_config_and_conditional_systemd_units() {
         user_pubkey: Vec::new(),
         node_id: "server-x.infra.local".to_string(),
         role: NodeRole::Relay as i32,
-        node_pubkey: relay_sk.verifying_key().to_bytes().to_vec(),
+        node_pubkey: relay_sk.public_key_bytes(),
         issued_at_unix_sec: now_sec - 60,
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
@@ -181,7 +180,7 @@ fn test_init_bundle_writes_config_and_conditional_systemd_units() {
 
     let loaded_cfg = RelayConfig::load(Some(&cfg_path_1)).unwrap();
     assert_eq!(loaded_cfg.grant.node_id, "server-x.infra.local");
-    assert_eq!(loaded_cfg.node_signing_key.to_bytes(), relay_sk.to_bytes());
+    assert_eq!(&*loaded_cfg.node_signing_key.seed_bytes(), &*relay_sk.seed_bytes());
     assert!(!loaded_cfg.zellij_enabled);
 
     RelayConfig::set_zellij_config(Some(&cfg_path_1), true, Some(18082)).unwrap();
@@ -285,8 +284,8 @@ impl SshcastService for MockCoordinator {
 #[tokio::test]
 async fn test_end_to_end_agent_session_failover_and_idle_timeout() {
     let tmp = TempDir::new().unwrap();
-    let user_sk = SigningKey::from_bytes(&[0x44; 32]);
-    let relay_sk = SigningKey::from_bytes(&[0x55; 32]);
+    let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x44; 48]);
+    let relay_sk = IdentitySigningKey::from_v2_master_seed(&[0x55; 48]);
 
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -298,7 +297,7 @@ async fn test_end_to_end_agent_session_failover_and_idle_timeout() {
         user_pubkey: Vec::new(),
         node_id: "server-x.infra.local".to_string(),
         role: NodeRole::Relay as i32,
-        node_pubkey: relay_sk.verifying_key().to_bytes().to_vec(),
+        node_pubkey: relay_sk.public_key_bytes(),
         issued_at_unix_sec: now_sec - 60,
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
@@ -651,7 +650,7 @@ async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u
 }
 
 async fn spawn_mock_renew_server(
-    op_sk: SigningKey,
+    op_sk: IdentitySigningKey,
     user_pk: Vec<u8>,
     expected_relay_pk: Vec<u8>,
     call_count: Arc<AtomicUsize>,
@@ -762,10 +761,10 @@ fn test_cert_needs_renewal_matrix() {
 #[test]
 fn test_import_user_cert_persists_atomically_and_validates_pubkey() {
     let tmp = TempDir::new().unwrap();
-    let op_sk = SigningKey::from_bytes(&[0x91; 32]);
-    let user_sk = SigningKey::from_bytes(&[0x11; 32]);
-    let other_user_sk = SigningKey::from_bytes(&[0x12; 32]);
-    let relay_sk = SigningKey::from_bytes(&[0x22; 32]);
+    let op_sk = IdentitySigningKey::from_v2_master_seed(&[0x91; 48]);
+    let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x11; 48]);
+    let other_user_sk = IdentitySigningKey::from_v2_master_seed(&[0x12; 48]);
+    let relay_sk = IdentitySigningKey::from_v2_master_seed(&[0x22; 48]);
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -776,7 +775,7 @@ fn test_import_user_cert_persists_atomically_and_validates_pubkey() {
         user_pubkey: Vec::new(),
         node_id: "relay-atomic".to_string(),
         role: NodeRole::Relay as i32,
-        node_pubkey: relay_sk.verifying_key().to_bytes().to_vec(),
+        node_pubkey: relay_sk.public_key_bytes(),
         issued_at_unix_sec: now_sec - 60,
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
@@ -816,7 +815,7 @@ fn test_import_user_cert_persists_atomically_and_validates_pubkey() {
     assert_eq!(reloaded.grant.user_cert, Some(cert));
 
     // Mismatched UserCert user_pubkey must fail without modifying relay.toml
-    let wrong_pk = other_user_sk.verifying_key().to_bytes().to_vec();
+    let wrong_pk = other_user_sk.public_key_bytes();
     let mut wrong_cert = UserCert {
         user_id: derive_user_id(&wrong_pk),
         user_pubkey: wrong_pk,
@@ -833,11 +832,11 @@ fn test_import_user_cert_persists_atomically_and_validates_pubkey() {
 #[tokio::test]
 async fn test_proactive_user_cert_renewal_and_atomic_persistence() {
     let tmp = TempDir::new().unwrap();
-    let op_sk = SigningKey::from_bytes(&[0x71; 32]);
-    let user_sk = SigningKey::from_bytes(&[0x72; 32]);
-    let relay_sk = SigningKey::from_bytes(&[0x73; 32]);
-    let user_pk = user_sk.verifying_key().to_bytes().to_vec();
-    let relay_pk = relay_sk.verifying_key().to_bytes().to_vec();
+    let op_sk = IdentitySigningKey::from_v2_master_seed(&[0x71; 48]);
+    let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x72; 48]);
+    let relay_sk = IdentitySigningKey::from_v2_master_seed(&[0x73; 48]);
+    let user_pk = user_sk.public_key_bytes();
+    let relay_pk = relay_sk.public_key_bytes();
 
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1061,11 +1060,11 @@ impl SshcastService for RejectStaleCertCoordinator {
 #[tokio::test]
 async fn test_reactive_renewal_on_unauthenticated_and_permission_denied_rpc() {
     let tmp = TempDir::new().unwrap();
-    let op_sk = SigningKey::from_bytes(&[0x81; 32]);
-    let user_sk = SigningKey::from_bytes(&[0x82; 32]);
-    let relay_sk = SigningKey::from_bytes(&[0x83; 32]);
-    let user_pk = user_sk.verifying_key().to_bytes().to_vec();
-    let relay_pk = relay_sk.verifying_key().to_bytes().to_vec();
+    let op_sk = IdentitySigningKey::from_v2_master_seed(&[0x81; 48]);
+    let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x82; 48]);
+    let relay_sk = IdentitySigningKey::from_v2_master_seed(&[0x83; 48]);
+    let user_pk = user_sk.public_key_bytes();
+    let relay_pk = relay_sk.public_key_bytes();
 
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1175,8 +1174,8 @@ async fn test_reactive_renewal_on_unauthenticated_and_permission_denied_rpc() {
 
 #[tokio::test]
 async fn test_renew_user_cert_http_handles_operator_rejection() {
-    let user_sk = SigningKey::from_bytes(&[0x61; 32]);
-    let relay_sk = SigningKey::from_bytes(&[0x62; 32]);
+    let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x61; 48]);
+    let relay_sk = IdentitySigningKey::from_v2_master_seed(&[0x62; 48]);
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -1187,7 +1186,7 @@ async fn test_renew_user_cert_http_handles_operator_rejection() {
         user_pubkey: Vec::new(),
         node_id: "relay-reject.local".to_string(),
         role: NodeRole::Relay as i32,
-        node_pubkey: relay_sk.verifying_key().to_bytes().to_vec(),
+        node_pubkey: relay_sk.public_key_bytes(),
         issued_at_unix_sec: now_sec - 60,
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
@@ -1230,8 +1229,8 @@ fn make_test_relay_bundle_token(
     node_id: &str,
     servers: Vec<&str>,
 ) -> String {
-    let user_sk = SigningKey::from_bytes(&[user_seed; 32]);
-    let relay_sk = SigningKey::from_bytes(&[relay_seed; 32]);
+    let user_sk = IdentitySigningKey::from_v2_master_seed(&[user_seed; 48]);
+    let relay_sk = IdentitySigningKey::from_v2_master_seed(&[relay_seed; 48]);
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -1241,7 +1240,7 @@ fn make_test_relay_bundle_token(
         user_pubkey: Vec::new(),
         node_id: node_id.to_string(),
         role: NodeRole::Relay as i32,
-        node_pubkey: relay_sk.verifying_key().to_bytes().to_vec(),
+        node_pubkey: relay_sk.public_key_bytes(),
         issued_at_unix_sec: now_sec - 60,
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
@@ -1276,8 +1275,8 @@ fn test_init_existing_config_confirmation_and_force() {
         "node-new.local",
         vec!["https://coord-new.example.com"],
     );
-    let expected_old_uid = derive_user_id(&SigningKey::from_bytes(&[0x11; 32]).verifying_key().to_bytes());
-    let expected_new_uid = derive_user_id(&SigningKey::from_bytes(&[0x33; 32]).verifying_key().to_bytes());
+    let expected_old_uid = derive_user_id(&IdentitySigningKey::from_v2_master_seed(&[0x11; 48]).public_key_bytes());
+    let expected_new_uid = derive_user_id(&IdentitySigningKey::from_v2_master_seed(&[0x33; 48]).public_key_bytes());
 
     // 1. Fresh init succeeds with overwrote_existing=false and ServiceAction::Skipped
     let out1 = run_init(&InitOptions {
@@ -1424,8 +1423,8 @@ fn test_init_existing_config_confirmation_and_force() {
     let reloaded = RelayConfig::load(Some(&cfg_path)).unwrap();
     assert_eq!(reloaded.grant.node_id, "node-new.local");
     assert_eq!(
-        reloaded.node_signing_key.to_bytes(),
-        SigningKey::from_bytes(&[0x44; 32]).to_bytes()
+        &*reloaded.node_signing_key.seed_bytes(),
+        &*IdentitySigningKey::from_v2_master_seed(&[0x44; 48]).seed_bytes()
     );
     assert!(!reloaded.zellij_enabled);
     assert!(
@@ -1719,4 +1718,52 @@ exit 0
         stderr5.contains("could not automatically restart sshcast-relay.service"),
         "expected restart warning on stderr: {stderr5}"
     );
+}
+
+#[test]
+fn test_legacy_v1_ed25519_bundle_init_compat() {
+    let tmp = TempDir::new().unwrap();
+    let user_sk = IdentitySigningKey::from_seed_bytes(&[0x21; 32]).unwrap();
+    let relay_sk = IdentitySigningKey::from_seed_bytes(&[0x22; 32]).unwrap();
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let mut grant = NodeGrant {
+        user_id: String::new(),
+        user_pubkey: Vec::new(),
+        node_id: "legacy-v1-relay.local".to_string(),
+        role: NodeRole::Relay as i32,
+        node_pubkey: relay_sk.public_key_bytes(),
+        issued_at_unix_sec: now_sec - 60,
+        expires_at_unix_sec: 0,
+        user_signature: Vec::new(),
+        user_cert: None,
+    };
+    sign_node_grant(&mut grant, &user_sk);
+
+    let bundle = EnrollmentBundle::new(
+        vec!["https://coord1.example.com".to_string()],
+        relay_sk.clone(),
+        grant,
+    );
+    let token = bundle.encode().unwrap();
+    assert!(token.starts_with("sc1_"));
+
+    let cfg_path = tmp.path().join("legacy_relay.toml");
+    run_init(&InitOptions {
+        bundle_token: token,
+        config_path: Some(cfg_path.clone()),
+        systemd_user_dir: Some(tmp.path().join("systemd-user")),
+        global_systemd_user_dir: tmp.path().join("global-empty"),
+        skip_systemctl: true,
+        enable_zellij: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let loaded = RelayConfig::load(Some(&cfg_path)).unwrap();
+    assert_eq!(loaded.grant.node_id, "legacy-v1-relay.local");
+    assert_eq!(&*loaded.node_signing_key.seed_bytes(), &*relay_sk.seed_bytes());
 }

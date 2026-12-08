@@ -1,12 +1,13 @@
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ed25519_dalek::SigningKey;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use sshcast_proto::bundle::EnrollmentBundle;
+use sshcast_proto::crypto::{derive_user_id, IdentitySigningKey};
 use sshcast_proto::v1::NodeGrant;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 fn default_idle_timeout_secs() -> u64 {
     900 // 15 minutes
@@ -39,7 +40,7 @@ pub fn default_stun_servers() -> Vec<String> {
 pub struct RelayConfigFile {
     /// Coordinator server URLs (e.g. ["https://sshcast.example.com", "http://127.0.0.1:50051"])
     pub servers: Vec<String>,
-    /// Base64 URL-safe encoded 32-byte Ed25519 private key seed for this relay node.
+    /// Base64 URL-safe encoded node private key seed for this relay node (32B v1 Ed25519 or 49B v2 hybrid).
     pub node_privkey_seed_b64: String,
     /// Base64 URL-safe encoded protobuf `NodeGrant` signed by the user's root key.
     pub grant_proto_b64: String,
@@ -78,7 +79,7 @@ pub struct RelayConfigFile {
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
     pub servers: Vec<String>,
-    pub node_signing_key: SigningKey,
+    pub node_signing_key: IdentitySigningKey,
     pub grant: NodeGrant,
     pub socket_path: PathBuf,
     pub idle_timeout_secs: u64,
@@ -102,7 +103,7 @@ impl RelayConfigFile {
             .expect("prost encode cannot fail on Vec");
         Self {
             servers: bundle.servers.clone(),
-            node_privkey_seed_b64: URL_SAFE_NO_PAD.encode(bundle.node_signing_key.to_bytes()),
+            node_privkey_seed_b64: URL_SAFE_NO_PAD.encode(&*bundle.node_signing_key.seed_bytes()),
             grant_proto_b64: URL_SAFE_NO_PAD.encode(grant_bytes),
             socket_path: None,
             idle_timeout_secs: default_idle_timeout_secs(),
@@ -142,13 +143,13 @@ impl RelayConfig {
             anyhow::bail!("relay configuration must specify at least one server URL");
         }
 
-        let seed_vec = URL_SAFE_NO_PAD
-            .decode(file.node_privkey_seed_b64.trim())
-            .context("invalid base64 in node_privkey_seed_b64")?;
-        let seed: [u8; 32] = seed_vec
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("node_privkey_seed_b64 must decode to 32 bytes"))?;
-        let node_signing_key = SigningKey::from_bytes(&seed);
+        let seed_vec = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(file.node_privkey_seed_b64.trim())
+                .context("invalid base64 in node_privkey_seed_b64")?,
+        );
+        let node_signing_key = IdentitySigningKey::from_seed_bytes(&seed_vec)
+            .context("invalid node_privkey_seed_b64")?;
 
         let grant_bytes = URL_SAFE_NO_PAD
             .decode(file.grant_proto_b64.trim())
@@ -236,9 +237,9 @@ impl RelayConfig {
             .context("failed to decode NodeGrant protobuf")?;
         if grant.user_pubkey != cert.user_pubkey {
             anyhow::bail!(
-                "UserCert user_pubkey ({}) does not match relay grant user_pubkey ({})",
-                hex::encode(&cert.user_pubkey),
-                hex::encode(&grant.user_pubkey)
+                "UserCert user_id ({}) does not match relay grant user_id ({})",
+                derive_user_id(&cert.user_pubkey),
+                derive_user_id(&grant.user_pubkey)
             );
         }
         grant.user_cert = Some(cert.clone());
