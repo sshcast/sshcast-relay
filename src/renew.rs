@@ -58,7 +58,14 @@ pub fn cert_needs_renewal(cert: Option<&UserCert>, now_sec: u64) -> bool {
     remaining <= threshold
 }
 
+/// Installs `aws-lc-rs` (with PQ hybrid `X25519MLKEM768` preferred) as the process-wide default
+/// `rustls` crypto provider so `tonic` and direct `tokio-rustls` connectors never hit a dual-provider panic.
+pub fn ensure_tls_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 fn build_tls_client_config() -> Result<Arc<rustls::ClientConfig>> {
+    ensure_tls_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
     if !native.certs.is_empty() {
@@ -66,7 +73,7 @@ fn build_tls_client_config() -> Result<Arc<rustls::ClientConfig>> {
     }
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .context("failed to configure TLS protocol versions")?
@@ -290,6 +297,11 @@ mod tests {
 
     #[test]
     fn test_build_tls_client_config_offline() {
-        build_tls_client_config().expect("TLS client config with ring + roots should build");
+        build_tls_client_config().expect("TLS client config with aws-lc-rs + roots should build");
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
     }
 }
