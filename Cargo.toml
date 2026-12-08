@@ -1,6 +1,6 @@
 [package]
 name = "sshcast-relay"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "Roaming SSH Agent Target Host Relay (systemd socket-activated Linux user session daemon)"
 license = "MIT OR Apache-2.0"

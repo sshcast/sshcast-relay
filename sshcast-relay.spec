@@ -2,7 +2,7 @@
 %global rustflags_codegen_units 16
 
 Name:           sshcast-relay
-Version:        0.1.1
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Target Host Relay Daemon for Sshcast Roaming SSH Agent
 License:        MIT OR Apache-2.0
@@ -19,7 +19,7 @@ Requires:       systemd
 Sshcast Target Host Relay (sshcast-relay) is a systemd --user socket-activated
 daemon listening on /run/user/$UID/sshcast.sock. It inspects deep caller
 process ancestry (/proc/<pid>), parses RFC 4252 SSH authentication requests,
-cryptographically signs SignRequests with its node Ed25519 key, and forwards
+cryptographically signs SignRequests with its hybrid node identity key, and forwards
 them over gRPC to sshcast-server.
 
 %prep
@@ -72,6 +72,9 @@ fi
 %config(noreplace) %{_sysconfdir}/fish/conf.d/sshcast-relay.fish
 
 %changelog
+* Tue Dec 08 2026 Paul Komkoff <i@stingr.net> - 0.2.0-1
+- Migrate relay identity keys to Protocol v2 hybrid ECDSA P-384 + ML-DSA-65 (keeping Phase 2 legacy v1 sc1_ compatibility) and switch TLS to aws-lc-rs with post-quantum hybrid KEX
+
 * Fri Nov 27 2026 Paul Komkoff <i@stingr.net> - 0.1.1-1
 - Prompt before overwriting existing relay.toml on init (--force to skip) and restart running sshcast-relay.service
 

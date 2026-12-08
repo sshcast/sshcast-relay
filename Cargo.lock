@@ -1682,7 +1682,7 @@ dependencies = [
 
 [[package]]
 name = "sshcast-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -1701,7 +1701,7 @@ dependencies = [
 
 [[package]]
 name = "sshcast-relay"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",
