@@ -239,6 +239,8 @@ where
         );
     }
 
+    let mut cfg_file = RelayConfigFile::from_bundle(&bundle)?;
+
     let cfg_path = match &opts.config_path {
         Some(p) => p.clone(),
         None => default_config_path()?,
@@ -297,7 +299,6 @@ where
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
 
-    let mut cfg_file = RelayConfigFile::from_bundle(&bundle);
     cfg_file.zellij_enabled = opts.enable_zellij;
     let toml_str =
         toml::to_string_pretty(&cfg_file).context("failed to serialize relay.toml")?;

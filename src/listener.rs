@@ -11,7 +11,9 @@ use tokio::sync::{watch, Mutex};
 use crate::agent::handle_agent_session;
 use crate::client::CoordinatorClient;
 use crate::config::{current_euid, RelayConfig};
-use crate::proc_inspector::{inspect_process_context, verify_peer_cred};
+use crate::proc_inspector::{
+    inspect_process_context_with_options, verify_peer_cred, ProcessInspectOptions,
+};
 
 pub const SD_LISTEN_FDS_START: i32 = 3;
 
@@ -138,6 +140,11 @@ pub async fn serve_with_listener(
 ) -> Result<()> {
     let expected_uid = current_euid();
     let hostname = cfg.grant.node_id.clone();
+    let inspect_opts = ProcessInspectOptions {
+        include_cmdline: cfg.include_cmdline,
+        include_cwd: cfg.include_cwd,
+        include_ancestors: cfg.include_ancestors,
+    };
     let effective_idle_timeout = if cfg.zellij_enabled {
         Duration::ZERO
     } else {
@@ -207,7 +214,8 @@ pub async fn serve_with_listener(
                 *last_activity.lock().await = Instant::now();
 
                 let t_proc = Instant::now();
-                let proc_ctx = inspect_process_context(&hostname, peer.uid, peer.pid);
+                let proc_ctx =
+                    inspect_process_context_with_options(&hostname, peer.uid, peer.pid, inspect_opts);
                 tracing::info!(
                     "Accepted agent connection (pid={}, comm={}, ancestors={}, proc_inspect_ms={})",
                     proc_ctx.pid,

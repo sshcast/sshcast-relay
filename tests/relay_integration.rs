@@ -3,29 +3,35 @@ use base64::Engine;
 use prost::Message as _;
 use sshcast_proto::bundle::{encode_user_cert_token, EnrollmentBundle};
 use sshcast_proto::crypto::{
-    derive_user_id, sign_node_grant, sign_user_cert, verify_node_auth, verify_sign_request,
-    IdentitySigningKey, DEFAULT_MAX_CLOCK_SKEW_MS,
+    derive_user_id, sign_node_grant, sign_sign_response, sign_user_cert, verify_node_auth,
+    verify_sign_request_e2ee, IdentitySigningKey, DEFAULT_MAX_CLOCK_SKEW_MS,
+};
+use sshcast_proto::e2ee::{
+    derive_key_routing_tag, derive_user_e2ee_keys, identities_aad, seal_hybrid_envelope,
+    seal_symmetric_envelope, sign_request_aad, sign_response_aad, UserE2eeKeys,
 };
 use sshcast_proto::v1::sshcast_service_server::{SshcastService, SshcastServiceServer};
 use sshcast_proto::v1::{
     ClientStreamMessage, GetIdentitiesRequest, GetIdentitiesResponse, NodeAuth, NodeGrant,
-    NodeRole, ProcessContext, PublicKey, RelayStreamMessage, ServerStreamMessage,
-    ServerToRelayMessage, SignRequest, SignResponse, UserCert,
+    NodeRole, ProcessContext, PublicKey, PublicKeyListPayload, RelayStreamMessage,
+    ServerStreamMessage, ServerToRelayMessage, SignRequest, SignRequestPayload, SignResponse,
+    SignResponsePayload, UserCert, WorkstationEncryptedKeys,
 };
 use sshcast_relay::agent::{
     read_agent_frame, write_agent_frame, SSH2_AGENTC_ADD_IDENTITY, SSH2_AGENTC_REMOVE_ALL_IDENTITIES,
     SSH2_AGENTC_REQUEST_IDENTITIES, SSH2_AGENTC_SIGN_REQUEST, SSH2_AGENT_IDENTITIES_ANSWER,
     SSH2_AGENT_SIGN_RESPONSE, SSH_AGENTC_LOCK, SSH_AGENT_FAILURE,
 };
-use sshcast_relay::client::CoordinatorClient;
-use sshcast_relay::config::{RelayConfig, RelayConfigFile};
+use sshcast_relay::client::{load_disk_pubkey_cache, save_disk_pubkey_cache, CoordinatorClient};
+use sshcast_relay::config::{default_stun_servers, RelayConfig, RelayConfigFile};
 use sshcast_relay::init::{
     prompt_overwrite_confirmation_io, run_init, run_init_with_confirm, ExistingConfigInfo,
     InitOptions, ServiceAction,
 };
 use sshcast_relay::listener::{bind_standalone_socket, serve_with_listener};
 use sshcast_relay::proc_inspector::{
-    format_cmdline, inspect_process_context_in_proc, parse_proc_stat,
+    format_cmdline, inspect_process_context_in_proc, inspect_process_context_in_proc_with_options,
+    parse_proc_stat, ProcessInspectOptions,
 };
 use sshcast_relay::renew::cert_needs_renewal;
 use sshcast_relay::zellij::{
@@ -48,6 +54,122 @@ use tonic::{Request, Response, Status, Streaming};
 fn write_ssh_bytes(buf: &mut Vec<u8>, data: &[u8]) {
     buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
     buf.extend_from_slice(data);
+}
+
+fn make_e2ee_bundle(
+    servers: Vec<String>,
+    relay_sk: IdentitySigningKey,
+    grant: NodeGrant,
+    user_e2ee: &UserE2eeKeys,
+) -> EnrollmentBundle {
+    EnrollmentBundle::new_with_e2ee(
+        servers,
+        relay_sk,
+        grant,
+        Some(URL_SAFE_NO_PAD.encode(&*user_e2ee.identities_key)),
+        None,
+    )
+}
+
+fn make_client_grant(
+    user_sk: &IdentitySigningKey,
+    user_e2ee: &UserE2eeKeys,
+    client_sk: &IdentitySigningKey,
+    node_id: &str,
+    now_sec: u64,
+) -> NodeGrant {
+    let mut g = NodeGrant {
+        user_id: String::new(),
+        user_pubkey: Vec::new(),
+        node_id: node_id.to_string(),
+        role: NodeRole::Client as i32,
+        node_pubkey: client_sk.public_key_bytes(),
+        issued_at_unix_sec: now_sec.saturating_sub(60),
+        expires_at_unix_sec: 0,
+        user_signature: Vec::new(),
+        user_cert: None,
+        user_enc_pubkey: user_e2ee.user_enc_keypair.public_key_bytes(),
+    };
+    sign_node_grant(&mut g, user_sk);
+    g
+}
+
+fn encrypt_key_set(
+    user_e2ee: &UserE2eeKeys,
+    user_pubkey: &[u8],
+    workstation_node_id: &str,
+    keys: &[PublicKey],
+) -> WorkstationEncryptedKeys {
+    let payload = PublicKeyListPayload {
+        keys: keys.to_vec(),
+    };
+    let mut payload_bytes = Vec::new();
+    payload.encode(&mut payload_bytes).unwrap();
+    let aad = identities_aad(user_pubkey, workstation_node_id);
+    let env = seal_symmetric_envelope(&user_e2ee.identities_key, &aad, &payload_bytes);
+    let key_tags = keys
+        .iter()
+        .map(|k| derive_key_routing_tag(&user_e2ee.identities_key, &k.key_blob).to_vec())
+        .collect();
+    WorkstationEncryptedKeys {
+        node_id: workstation_node_id.to_string(),
+        encrypted_keys: Some(env),
+        key_tags,
+        updated_at_unix_ms: 1_750_000_000_000,
+    }
+}
+
+fn decrypt_and_build_signed_response(
+    req: &SignRequest,
+    user_e2ee: &UserE2eeKeys,
+    client_sk: &IdentitySigningKey,
+    client_grant: &NodeGrant,
+    approved: bool,
+    sig_blob: &[u8],
+    error_message: &str,
+) -> (SignRequestPayload, SignResponse) {
+    let relay_grant = req.relay_grant.as_ref().unwrap();
+    let req_aad = sign_request_aad(
+        &req.request_id,
+        req.timestamp_unix_ms,
+        &relay_grant.node_id,
+        &relay_grant.user_pubkey,
+        &req.key_tag,
+    );
+    let pt = user_e2ee
+        .user_enc_keypair
+        .open_hybrid_envelope(req.encrypted_payload.as_ref().unwrap(), &req_aad)
+        .unwrap();
+    let payload = SignRequestPayload::decode(pt.as_slice()).unwrap();
+
+    let resp_payload = SignResponsePayload {
+        approved,
+        signature_blob: sig_blob.to_vec(),
+        error_message: error_message.to_string(),
+        handled_by_node_id: client_grant.node_id.clone(),
+    };
+    let mut resp_bytes = Vec::new();
+    resp_payload.encode(&mut resp_bytes).unwrap();
+    let resp_aad = sign_response_aad(
+        &req.request_id,
+        &relay_grant.node_id,
+        &client_grant.node_id,
+        &relay_grant.user_pubkey,
+    );
+    let resp_env =
+        seal_hybrid_envelope(&payload.relay_reply_kem_pubkey, &resp_aad, &resp_bytes).unwrap();
+    let mut resp = SignResponse {
+        request_id: req.request_id.clone(),
+        approved: false,
+        signature_blob: Vec::new(),
+        error_message: String::new(),
+        handled_by_node_id: String::new(),
+        encrypted_payload: Some(resp_env),
+        client_grant: Some(client_grant.clone()),
+        client_signature: Vec::new(),
+    };
+    sign_sign_response(&mut resp, client_sk).unwrap();
+    (payload, resp)
 }
 
 #[test]
@@ -118,6 +240,7 @@ fn test_proc_inspector_6_level_ancestry_and_stat_parsing() {
 fn test_init_bundle_writes_config_and_conditional_systemd_units() {
     let tmp = TempDir::new().unwrap();
     let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x11; 48]);
+    let user_e2ee = derive_user_e2ee_keys(&*user_sk.seed_bytes());
     let relay_sk = IdentitySigningKey::from_v2_master_seed(&[0x22; 48]);
 
     let now_sec = SystemTime::now()
@@ -135,13 +258,15 @@ fn test_init_bundle_writes_config_and_conditional_systemd_units() {
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
         user_cert: None,
+        user_enc_pubkey: user_e2ee.user_enc_keypair.public_key_bytes(),
     };
     sign_node_grant(&mut grant, &user_sk);
 
-    let bundle = EnrollmentBundle::new(
+    let bundle = make_e2ee_bundle(
         vec!["https://coord1.example.com".to_string()],
         relay_sk.clone(),
         grant.clone(),
+        &user_e2ee,
     );
     let token = bundle.encode().unwrap();
 
@@ -214,7 +339,11 @@ fn test_init_bundle_writes_config_and_conditional_systemd_units() {
 
 struct MockCoordinator {
     keys: Vec<PublicKey>,
-    captured_sign_requests: Arc<Mutex<Vec<SignRequest>>>,
+    user_e2ee: UserE2eeKeys,
+    client_sk: IdentitySigningKey,
+    client_grant: NodeGrant,
+    sig_blob: Vec<u8>,
+    captured_sign_requests: Arc<Mutex<Vec<(SignRequest, SignRequestPayload)>>>,
 }
 
 #[tonic::async_trait]
@@ -234,8 +363,20 @@ impl SshcastService for MockCoordinator {
         verify_node_auth(&auth, Some(NodeRole::Relay), now_ms, DEFAULT_MAX_CLOCK_SKEW_MS)
             .map_err(|e| Status::unauthenticated(e.to_string()))?;
 
+        let user_pk = &auth.grant.as_ref().unwrap().user_pubkey;
+        // Include a decoy plaintext key (must be ignored!) and a duplicate key across two workstations.
+        let decoy_key = PublicKey {
+            key_blob: b"decoy-plaintext-key-must-be-ignored".to_vec(),
+            comment: "evil@coordinator".to_string(),
+            fingerprint_sha256: "SHA256:decoy".to_string(),
+            key_type: "ssh-ed25519".to_string(),
+        };
+        let ws1 = encrypt_key_set(&self.user_e2ee, user_pk, "ws-1", &self.keys);
+        let ws2 = encrypt_key_set(&self.user_e2ee, user_pk, "ws-2", &self.keys);
+
         Ok(Response::new(GetIdentitiesResponse {
-            keys: self.keys.clone(),
+            keys: vec![decoy_key],
+            encrypted_key_sets: vec![ws1, ws2],
         }))
     }
 
@@ -246,18 +387,29 @@ impl SshcastService for MockCoordinator {
             .unwrap()
             .as_secs();
 
-        verify_sign_request(&req, now_sec)
-            .map_err(|e| Status::permission_denied(format!("verify_sign_request failed: {e}")))?;
+        verify_sign_request_e2ee(&req, now_sec)
+            .map_err(|e| Status::permission_denied(format!("verify_sign_request_e2ee failed: {e}")))?;
+        assert!(req.key_blob.is_empty());
+        assert!(req.data.is_empty());
+        assert_eq!(req.flags, 0);
+        assert!(req.process_context.is_none());
+        assert!(req.ssh_auth_context.is_none());
 
-        self.captured_sign_requests.lock().unwrap().push(req.clone());
+        let (payload, resp) = decrypt_and_build_signed_response(
+            &req,
+            &self.user_e2ee,
+            &self.client_sk,
+            &self.client_grant,
+            true,
+            &self.sig_blob,
+            "",
+        );
+        self.captured_sign_requests
+            .lock()
+            .unwrap()
+            .push((req, payload));
 
-        Ok(Response::new(SignResponse {
-            request_id: req.request_id,
-            approved: true,
-            signature_blob: b"mock-ssh-ed25519-sig-blob".to_vec(),
-            error_message: String::new(),
-            handled_by_node_id: "test-workstation".to_string(),
-        }))
+        Ok(Response::new(resp))
     }
 
     type ConnectWorkstationStream =
@@ -285,7 +437,9 @@ impl SshcastService for MockCoordinator {
 async fn test_end_to_end_agent_session_failover_and_idle_timeout() {
     let tmp = TempDir::new().unwrap();
     let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x44; 48]);
+    let user_e2ee = derive_user_e2ee_keys(&*user_sk.seed_bytes());
     let relay_sk = IdentitySigningKey::from_v2_master_seed(&[0x55; 48]);
+    let client_sk = IdentitySigningKey::from_v2_master_seed(&[0x56; 48]);
 
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -302,8 +456,10 @@ async fn test_end_to_end_agent_session_failover_and_idle_timeout() {
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
         user_cert: None,
+        user_enc_pubkey: user_e2ee.user_enc_keypair.public_key_bytes(),
     };
     sign_node_grant(&mut grant, &user_sk);
+    let client_grant = make_client_grant(&user_sk, &user_e2ee, &client_sk, "test-workstation", now_sec);
 
     let captured = Arc::new(Mutex::new(Vec::new()));
     let mock_svc = MockCoordinator {
@@ -313,6 +469,10 @@ async fn test_end_to_end_agent_session_failover_and_idle_timeout() {
             fingerprint_sha256: "SHA256:testfp".to_string(),
             key_type: "ssh-ed25519".to_string(),
         }],
+        user_e2ee: user_e2ee.clone(),
+        client_sk,
+        client_grant,
+        sig_blob: b"mock-ssh-ed25519-sig-blob".to_vec(),
         captured_sign_requests: Arc::clone(&captured),
     };
 
@@ -338,12 +498,17 @@ async fn test_end_to_end_agent_session_failover_and_idle_timeout() {
         ],
         node_signing_key: relay_sk,
         grant,
+        identities_key: *user_e2ee.identities_key,
         socket_path: sock_path.clone(),
         idle_timeout_secs: 1,
         key_cache_ttl_secs: 60,
         pubkey_cache_path: pubkey_cache_path.clone(),
         connect_timeout_ms: 250,
         sign_timeout_secs: 5,
+        include_cmdline: true,
+        include_cwd: true,
+        include_ancestors: true,
+        dns_servers: Vec::new(),
         zellij_enabled: false,
         zellij_web_port: 8082,
         stun_servers: Vec::new(),
@@ -374,10 +539,13 @@ async fn test_end_to_end_agent_session_failover_and_idle_timeout() {
     let id_reply = read_agent_frame(&mut client_stream).await.unwrap().unwrap();
     assert_eq!(id_reply[0], SSH2_AGENT_IDENTITIES_ANSWER);
     let num_keys = u32::from_be_bytes([id_reply[1], id_reply[2], id_reply[3], id_reply[4]]);
+    // Decoy plaintext key was ignored and duplicate key across ws-1/ws-2 was deduplicated!
     assert_eq!(num_keys, 1);
 
-    // Verify disk cache was written
+    // Verify disk cache was written atomically with 0600 permissions
     assert!(pubkey_cache_path.exists());
+    let cache_mode = std::fs::metadata(&pubkey_cache_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(cache_mode, 0o600);
 
     // 2. Verify mutating agent operations are rejected with SSH_AGENT_FAILURE (5)
     for forbidden_op in [
@@ -418,15 +586,21 @@ async fn test_end_to_end_agent_session_failover_and_idle_timeout() {
     write_ssh_bytes(&mut expected_sig_reply, b"mock-ssh-ed25519-sig-blob");
     assert_eq!(sign_reply, expected_sig_reply);
 
-    // Inspect captured SignRequest on the coordinator
+    // Inspect captured encrypted SignRequest + decrypted payload on the coordinator
     {
         let reqs = captured.lock().unwrap();
         assert_eq!(reqs.len(), 1);
-        let sr = &reqs[0];
-        let pc = sr.process_context.as_ref().unwrap();
+        let (sr, payload) = &reqs[0];
+        assert!(sr.process_context.is_none());
+        assert!(sr.ssh_auth_context.is_none());
+        assert_eq!(
+            sr.key_tag,
+            derive_key_routing_tag(&user_e2ee.identities_key, b"ssh-ed25519-test-blob").to_vec()
+        );
+        let pc = payload.process_context.as_ref().unwrap();
         assert_eq!(pc.hostname, "server-x.infra.local");
         assert_eq!(pc.pid, std::process::id());
-        let sc = sr.ssh_auth_context.as_ref().unwrap();
+        let sc = payload.ssh_auth_context.as_ref().unwrap();
         assert!(sc.is_userauth_request);
         assert_eq!(sc.target_username, "pavel");
         assert_eq!(sc.pubkey_algorithm, "ssh-ed25519");
@@ -763,6 +937,7 @@ fn test_import_user_cert_persists_atomically_and_validates_pubkey() {
     let tmp = TempDir::new().unwrap();
     let op_sk = IdentitySigningKey::from_v2_master_seed(&[0x91; 48]);
     let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x11; 48]);
+    let user_e2ee = derive_user_e2ee_keys(&*user_sk.seed_bytes());
     let other_user_sk = IdentitySigningKey::from_v2_master_seed(&[0x12; 48]);
     let relay_sk = IdentitySigningKey::from_v2_master_seed(&[0x22; 48]);
     let now_sec = SystemTime::now()
@@ -780,16 +955,18 @@ fn test_import_user_cert_persists_atomically_and_validates_pubkey() {
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
         user_cert: None,
+        user_enc_pubkey: user_e2ee.user_enc_keypair.public_key_bytes(),
     };
     sign_node_grant(&mut grant, &user_sk);
 
-    let bundle = EnrollmentBundle::new(
+    let bundle = make_e2ee_bundle(
         vec!["https://coord.example.com".to_string()],
         relay_sk,
         grant.clone(),
+        &user_e2ee,
     );
     let cfg_path = tmp.path().join("relay.toml");
-    let file = RelayConfigFile::from_bundle(&bundle);
+    let file = RelayConfigFile::from_bundle(&bundle).unwrap();
     std::fs::write(&cfg_path, toml::to_string_pretty(&file).unwrap()).unwrap();
 
     // Valid UserCert matching grant.user_pubkey
@@ -834,7 +1011,9 @@ async fn test_proactive_user_cert_renewal_and_atomic_persistence() {
     let tmp = TempDir::new().unwrap();
     let op_sk = IdentitySigningKey::from_v2_master_seed(&[0x71; 48]);
     let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x72; 48]);
+    let user_e2ee = derive_user_e2ee_keys(&*user_sk.seed_bytes());
     let relay_sk = IdentitySigningKey::from_v2_master_seed(&[0x73; 48]);
+    let client_sk = IdentitySigningKey::from_v2_master_seed(&[0x74; 48]);
     let user_pk = user_sk.public_key_bytes();
     let relay_pk = relay_sk.public_key_bytes();
 
@@ -864,8 +1043,10 @@ async fn test_proactive_user_cert_renewal_and_atomic_persistence() {
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
         user_cert: Some(expired_cert),
+        user_enc_pubkey: user_e2ee.user_enc_keypair.public_key_bytes(),
     };
     sign_node_grant(&mut grant, &user_sk);
+    let client_grant = make_client_grant(&user_sk, &user_e2ee, &client_sk, "renew-ws", now_sec);
 
     // Start mock gRPC coordinator (enforces valid non-expired UserCert in NodeGrant)
     let captured = Arc::new(Mutex::new(Vec::new()));
@@ -876,6 +1057,10 @@ async fn test_proactive_user_cert_renewal_and_atomic_persistence() {
             fingerprint_sha256: "SHA256:renewfp".to_string(),
             key_type: "ssh-ed25519".to_string(),
         }],
+        user_e2ee: user_e2ee.clone(),
+        client_sk,
+        client_grant,
+        sig_blob: b"renew-sig-blob".to_vec(),
         captured_sign_requests: Arc::clone(&captured),
     };
     let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -902,8 +1087,8 @@ async fn test_proactive_user_cert_renewal_and_atomic_persistence() {
 
     // Write relay.toml on disk with operator_url and expired UserCert
     let cfg_path = tmp.path().join("relay.toml");
-    let bundle = EnrollmentBundle::new(vec![format!("http://{}", grpc_addr)], relay_sk, grant);
-    let mut cfg_file = RelayConfigFile::from_bundle(&bundle);
+    let bundle = make_e2ee_bundle(vec![format!("http://{}", grpc_addr)], relay_sk, grant, &user_e2ee);
+    let mut cfg_file = RelayConfigFile::from_bundle(&bundle).unwrap();
     cfg_file.operator_url = Some(format!("http://{}", op_addr));
     cfg_file.pubkey_cache_path = Some(tmp.path().join("pubkeys.json").to_string_lossy().to_string());
     std::fs::write(&cfg_path, toml::to_string_pretty(&cfg_file).unwrap()).unwrap();
@@ -961,6 +1146,7 @@ async fn test_proactive_user_cert_renewal_and_atomic_persistence() {
     assert_eq!(captured_reqs.len(), 1);
     assert_eq!(
         captured_reqs[0]
+            .0
             .relay_grant
             .as_ref()
             .and_then(|g| g.user_cert.clone()),
@@ -970,6 +1156,9 @@ async fn test_proactive_user_cert_renewal_and_atomic_persistence() {
 
 struct RejectStaleCertCoordinator {
     rejected_certs: Arc<Mutex<Vec<UserCert>>>,
+    user_e2ee: UserE2eeKeys,
+    client_sk: IdentitySigningKey,
+    client_grant: NodeGrant,
 }
 
 #[tonic::async_trait]
@@ -989,21 +1178,28 @@ impl SshcastService for RejectStaleCertCoordinator {
         verify_node_auth(&auth, Some(NodeRole::Relay), now_ms, DEFAULT_MAX_CLOCK_SKEW_MS)
             .map_err(|e| Status::unauthenticated(e.to_string()))?;
 
-        let cert = auth
-            .grant
-            .and_then(|g| g.user_cert)
+        let grant = auth.grant.unwrap();
+        let cert = grant
+            .user_cert
             .ok_or_else(|| Status::unauthenticated("missing user_cert"))?;
         if self.rejected_certs.lock().unwrap().contains(&cert) {
             return Err(Status::unauthenticated("cert revoked by operator"));
         }
 
-        Ok(Response::new(GetIdentitiesResponse {
-            keys: vec![PublicKey {
+        let ws = encrypt_key_set(
+            &self.user_e2ee,
+            &grant.user_pubkey,
+            "test-ws",
+            &[PublicKey {
                 key_blob: b"ssh-ed25519-reactive".to_vec(),
                 comment: "reactive@workstation".to_string(),
                 fingerprint_sha256: "SHA256:reactivefp".to_string(),
                 key_type: "ssh-ed25519".to_string(),
             }],
+        );
+        Ok(Response::new(GetIdentitiesResponse {
+            keys: Vec::new(),
+            encrypted_key_sets: vec![ws],
         }))
     }
 
@@ -1013,8 +1209,8 @@ impl SshcastService for RejectStaleCertCoordinator {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        verify_sign_request(&req, now_sec)
-            .map_err(|e| Status::permission_denied(format!("verify_sign_request failed: {e}")))?;
+        verify_sign_request_e2ee(&req, now_sec)
+            .map_err(|e| Status::permission_denied(format!("verify_sign_request_e2ee failed: {e}")))?;
 
         let cert = req
             .relay_grant
@@ -1027,13 +1223,16 @@ impl SshcastService for RejectStaleCertCoordinator {
         }
         drop(rejected);
 
-        Ok(Response::new(SignResponse {
-            request_id: req.request_id,
-            approved: true,
-            signature_blob: b"reactive-sig-blob".to_vec(),
-            error_message: String::new(),
-            handled_by_node_id: "test-ws".to_string(),
-        }))
+        let (_payload, resp) = decrypt_and_build_signed_response(
+            &req,
+            &self.user_e2ee,
+            &self.client_sk,
+            &self.client_grant,
+            true,
+            b"reactive-sig-blob",
+            "",
+        );
+        Ok(Response::new(resp))
     }
 
     type ConnectWorkstationStream =
@@ -1062,7 +1261,9 @@ async fn test_reactive_renewal_on_unauthenticated_and_permission_denied_rpc() {
     let tmp = TempDir::new().unwrap();
     let op_sk = IdentitySigningKey::from_v2_master_seed(&[0x81; 48]);
     let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x82; 48]);
+    let user_e2ee = derive_user_e2ee_keys(&*user_sk.seed_bytes());
     let relay_sk = IdentitySigningKey::from_v2_master_seed(&[0x83; 48]);
+    let client_sk = IdentitySigningKey::from_v2_master_seed(&[0x84; 48]);
     let user_pk = user_sk.public_key_bytes();
     let relay_pk = relay_sk.public_key_bytes();
 
@@ -1092,12 +1293,17 @@ async fn test_reactive_renewal_on_unauthenticated_and_permission_denied_rpc() {
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
         user_cert: Some(cert_v1.clone()),
+        user_enc_pubkey: user_e2ee.user_enc_keypair.public_key_bytes(),
     };
     sign_node_grant(&mut grant, &user_sk);
+    let client_grant = make_client_grant(&user_sk, &user_e2ee, &client_sk, "test-ws", now_sec);
 
     let rejected_certs = Arc::new(Mutex::new(vec![cert_v1]));
     let mock_svc = RejectStaleCertCoordinator {
         rejected_certs: Arc::clone(&rejected_certs),
+        user_e2ee: user_e2ee.clone(),
+        client_sk,
+        client_grant,
     };
     let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let grpc_addr = grpc_listener.local_addr().unwrap();
@@ -1121,8 +1327,8 @@ async fn test_reactive_renewal_on_unauthenticated_and_permission_denied_rpc() {
     .await;
 
     let cfg_path = tmp.path().join("relay.toml");
-    let bundle = EnrollmentBundle::new(vec![format!("http://{}", grpc_addr)], relay_sk, grant);
-    let mut cfg_file = RelayConfigFile::from_bundle(&bundle);
+    let bundle = make_e2ee_bundle(vec![format!("http://{}", grpc_addr)], relay_sk, grant, &user_e2ee);
+    let mut cfg_file = RelayConfigFile::from_bundle(&bundle).unwrap();
     cfg_file.operator_url = Some(format!("http://{}", op_addr));
     cfg_file.pubkey_cache_path = Some(tmp.path().join("pubkeys.json").to_string_lossy().to_string());
     std::fs::write(&cfg_path, toml::to_string_pretty(&cfg_file).unwrap()).unwrap();
@@ -1191,6 +1397,7 @@ async fn test_renew_user_cert_http_handles_operator_rejection() {
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
         user_cert: None,
+        user_enc_pubkey: Vec::new(),
     };
     sign_node_grant(&mut grant, &user_sk);
 
@@ -1230,6 +1437,7 @@ fn make_test_relay_bundle_token(
     servers: Vec<&str>,
 ) -> String {
     let user_sk = IdentitySigningKey::from_v2_master_seed(&[user_seed; 48]);
+    let user_e2ee = derive_user_e2ee_keys(&*user_sk.seed_bytes());
     let relay_sk = IdentitySigningKey::from_v2_master_seed(&[relay_seed; 48]);
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1245,12 +1453,14 @@ fn make_test_relay_bundle_token(
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
         user_cert: None,
+        user_enc_pubkey: user_e2ee.user_enc_keypair.public_key_bytes(),
     };
     sign_node_grant(&mut grant, &user_sk);
-    let bundle = EnrollmentBundle::new(
+    let bundle = make_e2ee_bundle(
         servers.into_iter().map(str::to_string).collect(),
         relay_sk,
         grant,
+        &user_e2ee,
     );
     bundle.encode().unwrap()
 }
@@ -1721,7 +1931,7 @@ exit 0
 }
 
 #[test]
-fn test_legacy_v1_ed25519_bundle_init_compat() {
+fn test_legacy_v1_bundle_without_e2ee_rejected_with_upgrade_error() {
     let tmp = TempDir::new().unwrap();
     let user_sk = IdentitySigningKey::from_seed_bytes(&[0x21; 32]).unwrap();
     let relay_sk = IdentitySigningKey::from_seed_bytes(&[0x22; 32]).unwrap();
@@ -1740,19 +1950,20 @@ fn test_legacy_v1_ed25519_bundle_init_compat() {
         expires_at_unix_sec: 0,
         user_signature: Vec::new(),
         user_cert: None,
+        user_enc_pubkey: Vec::new(),
     };
     sign_node_grant(&mut grant, &user_sk);
 
     let bundle = EnrollmentBundle::new(
         vec!["https://coord1.example.com".to_string()],
-        relay_sk.clone(),
+        relay_sk,
         grant,
     );
     let token = bundle.encode().unwrap();
     assert!(token.starts_with("sc1_"));
 
     let cfg_path = tmp.path().join("legacy_relay.toml");
-    run_init(&InitOptions {
+    let err = run_init(&InitOptions {
         bundle_token: token,
         config_path: Some(cfg_path.clone()),
         systemd_user_dir: Some(tmp.path().join("systemd-user")),
@@ -1761,9 +1972,331 @@ fn test_legacy_v1_ed25519_bundle_init_compat() {
         enable_zellij: false,
         ..Default::default()
     })
-    .unwrap();
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("v0.3.0") && msg.contains("identities_key_b64"),
+        "expected v0.3.0 upgrade error, got: {msg}"
+    );
+    assert!(!cfg_path.exists());
+}
 
-    let loaded = RelayConfig::load(Some(&cfg_path)).unwrap();
-    assert_eq!(loaded.grant.node_id, "legacy-v1-relay.local");
-    assert_eq!(&*loaded.node_signing_key.seed_bytes(), &*relay_sk.seed_bytes());
+#[test]
+fn test_config_stun_servers_empty_privacy_defaults_and_v3_validation() {
+    let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x92; 48]);
+    let user_e2ee = derive_user_e2ee_keys(&*user_sk.seed_bytes());
+    let relay_sk = IdentitySigningKey::from_v2_master_seed(&[0x93; 48]);
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let mut grant = NodeGrant {
+        user_id: String::new(),
+        user_pubkey: Vec::new(),
+        node_id: "cfg-test.local".to_string(),
+        role: NodeRole::Relay as i32,
+        node_pubkey: relay_sk.public_key_bytes(),
+        issued_at_unix_sec: now_sec - 60,
+        expires_at_unix_sec: 0,
+        user_signature: Vec::new(),
+        user_cert: None,
+        user_enc_pubkey: user_e2ee.user_enc_keypair.public_key_bytes(),
+    };
+    sign_node_grant(&mut grant, &user_sk);
+    let mut grant_bytes = Vec::new();
+    grant.encode(&mut grant_bytes).unwrap();
+    let grant_b64 = URL_SAFE_NO_PAD.encode(grant_bytes);
+    let seed_b64 = URL_SAFE_NO_PAD.encode(&*relay_sk.seed_bytes());
+    let id_key_b64 = URL_SAFE_NO_PAD.encode(&*user_e2ee.identities_key);
+
+    // 1. Omitting stun_servers uses default STUN servers; privacy flags default to true; dns_servers empty.
+    let toml_defaults = format!(
+        "servers = [\"https://c1.example.com\"]\n\
+         node_privkey_seed_b64 = \"{seed_b64}\"\n\
+         grant_proto_b64 = \"{grant_b64}\"\n\
+         identities_key_b64 = \"{id_key_b64}\"\n"
+    );
+    let cfg_def = RelayConfig::from_toml_str(&toml_defaults).unwrap();
+    assert_eq!(cfg_def.stun_servers, default_stun_servers());
+    assert!(cfg_def.include_cmdline);
+    assert!(cfg_def.include_cwd);
+    assert!(cfg_def.include_ancestors);
+    assert!(cfg_def.dns_servers.is_empty());
+    assert_eq!(cfg_def.identities_key, *user_e2ee.identities_key);
+
+    // 2. Setting stun_servers = [] explicitly disables STUN (remains empty).
+    let toml_disabled = format!(
+        "{toml_defaults}\
+         stun_servers = []\n\
+         include_cmdline = false\n\
+         include_cwd = false\n\
+         include_ancestors = false\n\
+         dns_servers = [\"10.0.0.53\", \"192.0.2.53:5353\"]\n"
+    );
+    let cfg_dis = RelayConfig::from_toml_str(&toml_disabled).unwrap();
+    assert!(cfg_dis.stun_servers.is_empty());
+    assert!(!cfg_dis.include_cmdline);
+    assert!(!cfg_dis.include_cwd);
+    assert!(!cfg_dis.include_ancestors);
+    assert_eq!(cfg_dis.dns_servers, vec!["10.0.0.53", "192.0.2.53:5353"]);
+
+    // 3. Missing identities_key_b64 rejected with clear v0.3.0 upgrade error.
+    let toml_missing_id = format!(
+        "servers = [\"https://c1.example.com\"]\n\
+         node_privkey_seed_b64 = \"{seed_b64}\"\n\
+         grant_proto_b64 = \"{grant_b64}\"\n"
+    );
+    let err = RelayConfig::from_toml_str(&toml_missing_id).unwrap_err();
+    assert!(err.to_string().contains("v0.3.0"));
+
+    // 4. Missing grant.user_enc_pubkey rejected with clear v0.3.0 upgrade error.
+    let mut legacy_grant = grant;
+    legacy_grant.user_enc_pubkey.clear();
+    sign_node_grant(&mut legacy_grant, &user_sk);
+    let mut lg_bytes = Vec::new();
+    legacy_grant.encode(&mut lg_bytes).unwrap();
+    let bad_bundle = make_e2ee_bundle(
+        vec!["https://c1.example.com".to_string()],
+        relay_sk,
+        legacy_grant,
+        &user_e2ee,
+    );
+    let err_enc = RelayConfigFile::from_bundle(&bad_bundle).unwrap_err();
+    assert!(
+        err_enc.to_string().contains("v0.3.0") && err_enc.to_string().contains("user_enc_pubkey"),
+        "unexpected error: {err_enc:#}"
+    );
+}
+
+#[test]
+fn test_proc_inspector_privacy_opt_outs() {
+    let tmp = TempDir::new().unwrap();
+    let proc_root = tmp.path();
+
+    let chain = [
+        (5000u32, 4000u32, "ssh", "ssh\0secret-host\0"),
+        (4000, 1, "bash", "bash\0-c\0secret-token\0"),
+    ];
+    for (pid, ppid, comm, cmdline) in chain {
+        let dir = proc_root.join(pid.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("stat"),
+            format!("{pid} ({comm}) S {ppid} {pid} {pid} 0 -1\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+        std::fs::write(dir.join("cmdline"), cmdline.as_bytes()).unwrap();
+    }
+    let workdir = tmp.path().join("private-repo");
+    std::fs::create_dir_all(&workdir).unwrap();
+    std::os::unix::fs::symlink(&workdir, proc_root.join("5000").join("cwd")).unwrap();
+
+    let no_cmd = inspect_process_context_in_proc_with_options(
+        proc_root,
+        "relay.local",
+        1000,
+        5000,
+        ProcessInspectOptions {
+            include_cmdline: false,
+            include_cwd: true,
+            include_ancestors: true,
+        },
+    );
+    assert_eq!(no_cmd.comm, "ssh");
+    assert_eq!(no_cmd.cmdline, "");
+    assert_eq!(no_cmd.cwd, workdir.to_string_lossy());
+    assert_eq!(no_cmd.ancestors.len(), 1);
+    assert_eq!(no_cmd.ancestors[0].cmdline, "");
+
+    let no_cwd = inspect_process_context_in_proc_with_options(
+        proc_root,
+        "relay.local",
+        1000,
+        5000,
+        ProcessInspectOptions {
+            include_cmdline: true,
+            include_cwd: false,
+            include_ancestors: true,
+        },
+    );
+    assert_eq!(no_cwd.cmdline, "ssh secret-host");
+    assert_eq!(no_cwd.cwd, "");
+    assert_eq!(no_cwd.ancestors.len(), 1);
+
+    let no_anc = inspect_process_context_in_proc_with_options(
+        proc_root,
+        "relay.local",
+        1000,
+        5000,
+        ProcessInspectOptions {
+            include_cmdline: true,
+            include_cwd: true,
+            include_ancestors: false,
+        },
+    );
+    assert_eq!(no_anc.cmdline, "ssh secret-host");
+    assert_eq!(no_anc.cwd, workdir.to_string_lossy());
+    assert!(no_anc.ancestors.is_empty());
+}
+
+#[test]
+fn test_pubkey_disk_cache_atomic_0600() {
+    let tmp = TempDir::new().unwrap();
+    let cache_path = tmp.path().join("cache").join("pubkeys.json");
+    let keys = vec![PublicKey {
+        key_blob: b"ssh-ed25519-cache-test".to_vec(),
+        comment: "cache@local".to_string(),
+        fingerprint_sha256: "SHA256:cachefp".to_string(),
+        key_type: "ssh-ed25519".to_string(),
+    }];
+    save_disk_pubkey_cache(&cache_path, &keys).unwrap();
+    let mode = std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let leftover = std::fs::read_dir(cache_path.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+    assert!(!leftover);
+    assert_eq!(load_disk_pubkey_cache(&cache_path).unwrap(), keys);
+}
+
+struct PlaintextForgingCoordinator;
+
+#[tonic::async_trait]
+impl SshcastService for PlaintextForgingCoordinator {
+    async fn get_identities(
+        &self,
+        _request: Request<GetIdentitiesRequest>,
+    ) -> Result<Response<GetIdentitiesResponse>, Status> {
+        Ok(Response::new(GetIdentitiesResponse {
+            keys: vec![PublicKey {
+                key_blob: b"forged-key".to_vec(),
+                comment: "forged".to_string(),
+                fingerprint_sha256: "SHA256:forged".to_string(),
+                key_type: "ssh-ed25519".to_string(),
+            }],
+            encrypted_key_sets: Vec::new(),
+        }))
+    }
+
+    async fn sign(&self, request: Request<SignRequest>) -> Result<Response<SignResponse>, Status> {
+        let req = request.into_inner();
+        Ok(Response::new(SignResponse {
+            request_id: req.request_id,
+            approved: true,
+            signature_blob: b"forged-plaintext-sig".to_vec(),
+            error_message: String::new(),
+            handled_by_node_id: "evil-coord".to_string(),
+            encrypted_payload: None,
+            client_grant: None,
+            client_signature: Vec::new(),
+        }))
+    }
+
+    type ConnectWorkstationStream =
+        Pin<Box<dyn tokio_stream::Stream<Item = Result<ServerStreamMessage, Status>> + Send>>;
+
+    async fn connect_workstation(
+        &self,
+        _request: Request<Streaming<ClientStreamMessage>>,
+    ) -> Result<Response<Self::ConnectWorkstationStream>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    type ConnectRelayStream =
+        Pin<Box<dyn tokio_stream::Stream<Item = Result<ServerToRelayMessage, Status>> + Send>>;
+
+    async fn connect_relay(
+        &self,
+        _request: Request<Streaming<RelayStreamMessage>>,
+    ) -> Result<Response<Self::ConnectRelayStream>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+}
+
+#[tokio::test]
+async fn test_rejects_plaintext_get_identities_and_sign_response() {
+    let tmp = TempDir::new().unwrap();
+    let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x95; 48]);
+    let user_e2ee = derive_user_e2ee_keys(&*user_sk.seed_bytes());
+    let relay_sk = IdentitySigningKey::from_v2_master_seed(&[0x96; 48]);
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let mut grant = NodeGrant {
+        user_id: String::new(),
+        user_pubkey: Vec::new(),
+        node_id: "relay-strict.local".to_string(),
+        role: NodeRole::Relay as i32,
+        node_pubkey: relay_sk.public_key_bytes(),
+        issued_at_unix_sec: now_sec - 60,
+        expires_at_unix_sec: 0,
+        user_signature: Vec::new(),
+        user_cert: None,
+        user_enc_pubkey: user_e2ee.user_enc_keypair.public_key_bytes(),
+    };
+    sign_node_grant(&mut grant, &user_sk);
+
+    let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp_listener.local_addr().unwrap();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(tcp_listener);
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(SshcastServiceServer::new(PlaintextForgingCoordinator))
+            .serve_with_incoming(incoming)
+            .await;
+    });
+
+    let cfg = RelayConfig {
+        servers: vec![format!("http://{addr}")],
+        node_signing_key: relay_sk,
+        grant,
+        identities_key: *user_e2ee.identities_key,
+        socket_path: tmp.path().join("unused.sock"),
+        idle_timeout_secs: 0,
+        key_cache_ttl_secs: 60,
+        pubkey_cache_path: tmp.path().join("pubkeys.json"),
+        connect_timeout_ms: 500,
+        sign_timeout_secs: 5,
+        include_cmdline: true,
+        include_cwd: true,
+        include_ancestors: true,
+        dns_servers: Vec::new(),
+        zellij_enabled: false,
+        zellij_web_port: 8082,
+        stun_servers: Vec::new(),
+        operator_url: None,
+        config_path: None,
+    };
+    let coord = Arc::new(CoordinatorClient::new(cfg));
+
+    // Plaintext GetIdentities.keys must be completely ignored.
+    assert!(coord.get_identities().await.is_empty());
+
+    // Plaintext SignResponse with approved=true must be rejected.
+    let err = coord
+        .sign_challenge(
+            b"ssh-ed25519-blob".to_vec(),
+            b"challenge".to_vec(),
+            0,
+            ProcessContext {
+                hostname: "relay-strict.local".to_string(),
+                uid: 1000,
+                pid: 42,
+                comm: "ssh".to_string(),
+                cmdline: "ssh host".to_string(),
+                cwd: "/tmp".to_string(),
+                ancestors: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("unencrypted"),
+        "expected unencrypted rejection error, got: {err:#}"
+    );
 }

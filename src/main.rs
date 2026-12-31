@@ -58,6 +58,18 @@ enum Commands {
         /// Optional override for idle auto-exit timeout in seconds (0 = never exit)
         #[arg(long)]
         idle_timeout_secs: Option<u64>,
+
+        /// Omit caller command lines (/proc/<pid>/cmdline) from encrypted SignRequests
+        #[arg(long, default_value_t = false)]
+        no_cmdline: bool,
+
+        /// Omit caller working directories (/proc/<pid>/cwd) from encrypted SignRequests
+        #[arg(long, default_value_t = false)]
+        no_cwd: bool,
+
+        /// Omit parent process ancestry walks from encrypted SignRequests
+        #[arg(long, default_value_t = false)]
+        no_ancestors: bool,
     },
     /// Configure or inspect Zellij Web session advertisement and tunneling on this relay host
     Zellij {
@@ -175,6 +187,9 @@ async fn main() -> Result<()> {
             config,
             socket,
             idle_timeout_secs,
+            no_cmdline,
+            no_cwd,
+            no_ancestors,
         } => {
             let mut cfg = RelayConfig::load(config.as_deref())?;
             if let Some(sock) = socket {
@@ -182,6 +197,15 @@ async fn main() -> Result<()> {
             }
             if let Some(idle) = idle_timeout_secs {
                 cfg.idle_timeout_secs = idle;
+            }
+            if no_cmdline {
+                cfg.include_cmdline = false;
+            }
+            if no_cwd {
+                cfg.include_cwd = false;
+            }
+            if no_ancestors {
+                cfg.include_ancestors = false;
             }
             run_daemon(cfg).await
         }
@@ -224,7 +248,14 @@ async fn main() -> Result<()> {
                 println!("Node ID:         {}", cfg.grant.node_id);
                 println!("Zellij Enabled:  {}", cfg.zellij_enabled);
                 println!("Zellij Web Port: 127.0.0.1:{}", cfg.zellij_web_port);
-                println!("STUN Servers:    {}", cfg.stun_servers.join(", "));
+                println!(
+                    "STUN Servers:    {}",
+                    if cfg.stun_servers.is_empty() {
+                        "(disabled)".to_string()
+                    } else {
+                        cfg.stun_servers.join(", ")
+                    }
+                );
                 let sessions = discover_zellij_sessions();
                 if sessions.is_empty() {
                     println!("Active Sessions: (none)");

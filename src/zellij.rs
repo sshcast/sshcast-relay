@@ -1,17 +1,27 @@
 use anyhow::{Context, Result};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use prost::Message;
+use rand::RngCore;
 use sshcast_proto::crypto::{
-    create_node_auth, sign_zellij_tunnel_frame, verify_zellij_tunnel_frame,
+    create_node_auth, sign_relay_zellij_status, sign_zellij_tunnel_frame,
+    verify_zellij_tunnel_frame,
+};
+use sshcast_proto::e2ee::{
+    hybrid_kem_encapsulate, seal_hybrid_envelope, zellij_status_aad, AEAD_TAG_LEN,
 };
 use sshcast_proto::p2p::{
-    build_stun_binding_request, derive_p2p_session_keys, parse_stun_binding_response,
-    P2pEndpointHandshake, P2pStreamCipher,
+    build_stun_binding_request, derive_p2p_connection_keys, derive_zellij_tunnel_keys,
+    open_zellij_tunnel_frame, parse_stun_binding_response, seal_zellij_tunnel_frame,
+    P2pAeadStreamState, P2pAnswerHandshake, P2pCandidatesPayload, P2pEndpointHandshake,
+    ZellijOpenAck, ZellijOpenInit, MAX_P2P_AEAD_FRAME_LEN, ZELLIJ_DIR_C2R, ZELLIJ_DIR_R2C,
 };
 use sshcast_proto::v1::relay_stream_message::Payload as RelayOutPayload;
 use sshcast_proto::v1::server_to_relay_message::Payload as ServerInPayload;
 use sshcast_proto::v1::sshcast_service_client::SshcastServiceClient;
 use sshcast_proto::v1::{
-    NodeRole, RelayStreamMessage, RelayZellijStatus, ZellijFrameType, ZellijSessionInfo,
-    ZellijTunnelFrame,
+    NodeRole, RelayStreamMessage, RelayZellijStatus, RelayZellijStatusPayload, ZellijFrameType,
+    ZellijSessionInfo, ZellijTunnelFrame,
 };
 use std::collections::HashMap;
 use std::io::Read as _;
@@ -20,11 +30,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch, Mutex};
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{ClientTlsConfig, Endpoint};
+use zeroize::Zeroizing;
 
 use crate::client::CoordinatorClient;
 use crate::config::{home_dir, RelayConfig};
@@ -912,30 +924,34 @@ async fn gather_candidates_and_punch(
             }
         }
 
-        // Query first reachable STUN server with a short timeout
-        let (stun_req, tx_id) = build_stun_binding_request();
+        // Query first reachable STUN server with a short timeout (skip completely if disabled).
+        if !stun_servers.is_empty() {
+            let (stun_req, tx_id) = build_stun_binding_request();
 
-        for stun_srv in stun_servers {
-            let send_fut = udp_sock.send_to(&stun_req, stun_srv.as_str());
-            if tokio::time::timeout(Duration::from_millis(250), send_fut)
-                .await
-                .is_ok()
-            {
-                let mut buf = [0u8; 512];
-                if let Ok(Ok((n, _))) =
-                    tokio::time::timeout(Duration::from_millis(350), udp_sock.recv_from(&mut buf))
-                        .await
+            for stun_srv in stun_servers {
+                let send_fut = udp_sock.send_to(&stun_req, stun_srv.as_str());
+                if tokio::time::timeout(Duration::from_millis(250), send_fut)
+                    .await
+                    .is_ok()
                 {
-                    if let Some(mapped) = parse_stun_binding_response(&buf[..n], &tx_id) {
-                        let udp_s = mapped.to_string();
-                        if !udp_candidates.contains(&udp_s) {
-                            udp_candidates.push(udp_s);
+                    let mut buf = [0u8; 512];
+                    if let Ok(Ok((n, _))) = tokio::time::timeout(
+                        Duration::from_millis(350),
+                        udp_sock.recv_from(&mut buf),
+                    )
+                    .await
+                    {
+                        if let Some(mapped) = parse_stun_binding_response(&buf[..n], &tx_id) {
+                            let udp_s = mapped.to_string();
+                            if !udp_candidates.contains(&udp_s) {
+                                udp_candidates.push(udp_s);
+                            }
+                            let tcp_s = SocketAddr::new(mapped.ip(), local_tcp_port).to_string();
+                            if !tcp_candidates.contains(&tcp_s) {
+                                tcp_candidates.insert(0, tcp_s);
+                            }
+                            break;
                         }
-                        let tcp_s = SocketAddr::new(mapped.ip(), local_tcp_port).to_string();
-                        if !tcp_candidates.contains(&tcp_s) {
-                            tcp_candidates.insert(0, tcp_s);
-                        }
-                        break;
                     }
                 }
             }
@@ -945,40 +961,87 @@ async fn gather_candidates_and_punch(
     (tcp_candidates, udp_candidates)
 }
 
+async fn read_p2p_aead_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    state: &mut P2pAeadStreamState,
+) -> Result<Option<Vec<u8>>> {
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e).context("failed to read P2P AEAD frame length"),
+    }
+    let ct_len = u32::from_be_bytes(len_buf) as usize;
+    if ct_len < AEAD_TAG_LEN || ct_len > MAX_P2P_AEAD_FRAME_LEN + AEAD_TAG_LEN {
+        anyhow::bail!("invalid P2P AEAD frame length: {ct_len}");
+    }
+    let mut ct = vec![0u8; ct_len];
+    reader
+        .read_exact(&mut ct)
+        .await
+        .context("failed to read P2P AEAD frame body")?;
+    let pt = state
+        .open_frame(&ct)
+        .map_err(|e| anyhow::anyhow!("P2P AEAD open failed: {e}"))?;
+    Ok(Some(pt))
+}
+
+async fn write_p2p_aead_bytes<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    state: &mut P2pAeadStreamState,
+    plaintext: &[u8],
+) -> Result<()> {
+    for chunk in plaintext.chunks(MAX_P2P_AEAD_FRAME_LEN) {
+        let framed = state
+            .seal_frame(chunk)
+            .map_err(|e| anyhow::anyhow!("P2P AEAD seal failed: {e}"))?;
+        writer.write_all(&framed).await?;
+    }
+    Ok(())
+}
+
 async fn handle_direct_p2p_tcp_stream(
     mut p2p_stream: TcpStream,
     web_mgr: Arc<ZellijWebManager>,
-    client_auth_token: [u8; 32],
-    relay_auth_token: [u8; 32],
-    cipher_key: [u8; 32],
+    p2p_master_key: Zeroizing<[u8; 32]>,
 ) -> Result<()> {
-    let mut c2r_cipher = P2pStreamCipher::new(cipher_key, b"c2r");
-    let mut r2c_cipher = P2pStreamCipher::new(cipher_key, b"r2c");
+    let mut client_conn_salt = [0u8; 32];
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        p2p_stream.read_exact(&mut client_conn_salt),
+    )
+    .await
+    .context("P2P connection salt read timed out")??;
+
+    let mut relay_conn_salt = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut relay_conn_salt);
+    p2p_stream.write_all(&relay_conn_salt).await?;
+
+    let (c2r_auth, r2c_auth, c2r_aead_key, r2c_aead_key) =
+        derive_p2p_connection_keys(&p2p_master_key, &client_conn_salt, &relay_conn_salt);
 
     let mut auth_buf = [0u8; 32];
     tokio::time::timeout(Duration::from_secs(3), p2p_stream.read_exact(&mut auth_buf))
         .await
-        .context("P2P stream handshake timed out")??;
-    c2r_cipher.apply_keystream(&mut auth_buf);
-    if auth_buf != client_auth_token {
+        .context("P2P stream auth handshake timed out")??;
+    if !bool::from(c2r_auth.ct_eq(&auth_buf)) {
         anyhow::bail!("invalid P2P client auth token");
     }
 
-    let mut reply_auth = relay_auth_token;
-    r2c_cipher.apply_keystream(&mut reply_auth);
-    p2p_stream.write_all(&reply_auth).await?;
+    p2p_stream.write_all(&*r2c_auth).await?;
 
-    // Read the first chunk of request data; if EOF (0 bytes), this was a P2P reachability probe.
-    let mut first_buf = vec![0u8; 16384];
-    let first_n = match p2p_stream.read(&mut first_buf).await {
-        Ok(0) | Err(_) => return Ok(()),
-        Ok(n) => n,
+    let mut c2r_aead = P2pAeadStreamState::new(*c2r_aead_key, ZELLIJ_DIR_C2R);
+    let mut r2c_aead = P2pAeadStreamState::new(*r2c_aead_key, ZELLIJ_DIR_R2C);
+
+    // Read the first decrypted frame; if EOF, this was a P2P reachability probe.
+    let first_buf = match read_p2p_aead_frame(&mut p2p_stream, &mut c2r_aead).await {
+        Ok(Some(buf)) => buf,
+        Ok(None) => return Ok(()),
+        Err(e) => return Err(e),
     };
-    c2r_cipher.apply_keystream(&mut first_buf[..first_n]);
 
-    if let Some(mut static_resp) = try_build_sshcast_asset_http_response(&first_buf[..first_n]) {
-        r2c_cipher.apply_keystream(&mut static_resp);
-        p2p_stream.write_all(&static_resp).await?;
+    if let Some(static_resp) = try_build_sshcast_asset_http_response(&first_buf) {
+        write_p2p_aead_bytes(&mut p2p_stream, &mut r2c_aead, &static_resp).await?;
         let _ = p2p_stream.shutdown().await;
         return Ok(());
     }
@@ -993,23 +1056,17 @@ async fn handle_direct_p2p_tcp_stream(
     let (mut z_rd, mut z_wr) = zellij_stream.into_split();
 
     let web_port = web_mgr.web_port();
-    let rewritten_first = rewrite_http_request_for_zellij_web(
-        &first_buf[..first_n],
-        web_port,
-        session_cookie.as_deref(),
-    );
+    let rewritten_first =
+        rewrite_http_request_for_zellij_web(&first_buf, web_port, session_cookie.as_deref());
     z_wr.write_all(&rewritten_first).await?;
 
     let mut c2r_task = tokio::spawn(async move {
-        let mut buf = vec![0u8; 16384];
         loop {
-            let n = match p2p_rd.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
+            let chunk = match read_p2p_aead_frame(&mut p2p_rd, &mut c2r_aead).await {
+                Ok(Some(pt)) => pt,
+                Ok(None) | Err(_) => break,
             };
-            let chunk = &mut buf[..n];
-            c2r_cipher.apply_keystream(chunk);
-            if z_wr.write_all(chunk).await.is_err() {
+            if z_wr.write_all(&chunk).await.is_err() {
                 break;
             }
         }
@@ -1038,8 +1095,10 @@ async fn handle_direct_p2p_tcp_stream(
             if is_ws {
                 rewrite_websocket_normal_close_to_4001(&mut out_bytes);
             }
-            r2c_cipher.apply_keystream(&mut out_bytes);
-            if p2p_wr.write_all(&out_bytes).await.is_err() {
+            if write_p2p_aead_bytes(&mut p2p_wr, &mut r2c_aead, &out_bytes)
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -1052,15 +1111,97 @@ async fn handle_direct_p2p_tcp_stream(
     Ok(())
 }
 
+struct ActiveRelayedTunnel {
+    tx: mpsc::Sender<Option<Vec<u8>>>,
+    c2r_key: Zeroizing<[u8; 32]>,
+    expected_c2r_seq: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_encrypted_zellij_frame(
+    outbound_tx: &mpsc::Sender<RelayStreamMessage>,
+    r2c_key: &[u8; 32],
+    r2c_seq: &mut u64,
+    tunnel_id: &str,
+    relay_node_id: &str,
+    client_node_id: &str,
+    frame_type: ZellijFrameType,
+    plaintext: &[u8],
+    error_message: String,
+) -> bool {
+    let Some(next_seq) = r2c_seq.checked_add(1) else {
+        return false;
+    };
+    let seq = *r2c_seq;
+    *r2c_seq = next_seq;
+    let payload = seal_zellij_tunnel_frame(
+        r2c_key,
+        tunnel_id,
+        frame_type as i32,
+        ZELLIJ_DIR_R2C,
+        seq,
+        plaintext,
+    );
+    outbound_tx
+        .send(RelayStreamMessage {
+            payload: Some(RelayOutPayload::ZellijFrame(ZellijTunnelFrame {
+                tunnel_id: tunnel_id.to_string(),
+                relay_node_id: relay_node_id.to_string(),
+                client_node_id: client_node_id.to_string(),
+                frame_type: frame_type as i32,
+                payload,
+                error_message,
+                sender_grant: None,
+                sender_signature: Vec::new(),
+                seq,
+            })),
+        })
+        .await
+        .is_ok()
+}
+
+pub async fn build_signed_zellij_status(
+    coord: &CoordinatorClient,
+    sessions: Vec<ZellijSessionInfo>,
+) -> Result<RelayZellijStatus> {
+    let grant = coord.current_grant().await;
+    let updated_at_unix_ms = now_unix_ms();
+    let payload = RelayZellijStatusPayload {
+        zellij_enabled: true,
+        sessions,
+    };
+    let mut payload_bytes = Vec::new();
+    payload
+        .encode(&mut payload_bytes)
+        .expect("prost encode cannot fail on Vec");
+    let aad = zellij_status_aad(&grant.node_id, &grant.user_pubkey, updated_at_unix_ms);
+    let env = seal_hybrid_envelope(&grant.user_enc_pubkey, &aad, &payload_bytes)
+        .map_err(|e| anyhow::anyhow!("failed to encrypt RelayZellijStatusPayload: {e}"))?;
+    let mut status = RelayZellijStatus {
+        node_id: grant.node_id.clone(),
+        zellij_enabled: false,
+        sessions: Vec::new(),
+        updated_at_unix_ms,
+        encrypted_status: Some(env),
+        relay_grant: Some(grant),
+        relay_signature: Vec::new(),
+    };
+    sign_relay_zellij_status(&mut status, &coord.config().node_signing_key)
+        .context("failed to sign RelayZellijStatus")?;
+    Ok(status)
+}
+
 async fn handle_incoming_zellij_frame(
     frame: ZellijTunnelFrame,
     coord: Arc<CoordinatorClient>,
     web_mgr: Arc<ZellijWebManager>,
-    active_tunnels: Arc<Mutex<HashMap<String, mpsc::Sender<Option<Vec<u8>>>>>>,
+    active_tunnels: Arc<Mutex<HashMap<String, ActiveRelayedTunnel>>>,
     outbound_tx: mpsc::Sender<RelayStreamMessage>,
 ) {
     let cfg = coord.config();
-    match ZellijFrameType::try_from(frame.frame_type).unwrap_or(ZellijFrameType::Unspecified) {
+    let frame_type =
+        ZellijFrameType::try_from(frame.frame_type).unwrap_or(ZellijFrameType::Unspecified);
+    match frame_type {
         ZellijFrameType::P2pOffer => {
             tokio::spawn(async move {
                 let cfg = coord.config();
@@ -1098,8 +1239,26 @@ async fn handle_incoming_zellij_frame(
                 )
                 .await;
 
-                let answer = P2pEndpointHandshake::new(tcp_candidates, udp_candidates);
-                let answer_bytes = answer.to_bytes();
+                let relay_cands = P2pCandidatesPayload {
+                    tcp_candidates,
+                    udp_candidates,
+                };
+                let (answer_hs, master_key) = match P2pAnswerHandshake::seal_from_offer(
+                    &frame.tunnel_id,
+                    &offer,
+                    &frame.sender_signature,
+                    &relay_cands,
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::warn!(
+                            "Failed to seal P2P_ANSWER for tunnel {}: {}",
+                            frame.tunnel_id,
+                            e
+                        );
+                        return;
+                    }
+                };
 
                 let grant = coord.current_grant().await;
                 let mut reply_frame = ZellijTunnelFrame {
@@ -1107,20 +1266,16 @@ async fn handle_incoming_zellij_frame(
                     relay_node_id: cfg.grant.node_id.clone(),
                     client_node_id: frame.client_node_id.clone(),
                     frame_type: ZellijFrameType::P2pAnswer as i32,
-                    payload: answer_bytes,
+                    payload: answer_hs.to_bytes(),
                     error_message: String::new(),
                     sender_grant: Some(grant),
                     sender_signature: Vec::new(),
+                    seq: 0,
                 };
-                let _ = sign_zellij_tunnel_frame(&mut reply_frame, &cfg.node_signing_key);
-
-                let (client_auth_token, relay_auth_token, cipher_key) = derive_p2p_session_keys(
-                    &frame.tunnel_id,
-                    &offer,
-                    &frame.sender_signature,
-                    &answer,
-                    &reply_frame.sender_signature,
-                );
+                if let Err(e) = sign_zellij_tunnel_frame(&mut reply_frame, &cfg.node_signing_key) {
+                    tracing::warn!("Failed to sign P2P_ANSWER: {}", e);
+                    return;
+                }
 
                 let _ = outbound_tx
                     .send(RelayStreamMessage {
@@ -1133,15 +1288,9 @@ async fn handle_incoming_zellij_frame(
                         Ok(Ok((stream, peer_addr))) => {
                             tracing::debug!("Accepted direct P2P Zellij stream from {}", peer_addr);
                             let mgr = Arc::clone(&web_mgr);
+                            let key = master_key.clone();
                             tokio::spawn(async move {
-                                let _ = handle_direct_p2p_tcp_stream(
-                                    stream,
-                                    mgr,
-                                    client_auth_token,
-                                    relay_auth_token,
-                                    cipher_key,
-                                )
-                                .await;
+                                let _ = handle_direct_p2p_tcp_stream(stream, mgr, key).await;
                             });
                         }
                         _ => break,
@@ -1160,22 +1309,112 @@ async fn handle_incoming_zellij_frame(
                 return;
             }
 
+            let Some(open_init) = ZellijOpenInit::from_bytes(&frame.payload) else {
+                tracing::warn!("Rejected Zellij OPEN frame with invalid ZellijOpenInit JSON");
+                return;
+            };
+            let Ok(client_eph_kem_pubkey) = URL_SAFE_NO_PAD
+                .decode(open_init.client_eph_kem_pubkey_b64.trim_end_matches('='))
+            else {
+                tracing::warn!("Rejected Zellij OPEN frame with invalid KEM pubkey base64");
+                return;
+            };
+            let Ok(client_salt) =
+                URL_SAFE_NO_PAD.decode(open_init.client_salt_b64.trim_end_matches('='))
+            else {
+                tracing::warn!("Rejected Zellij OPEN frame with invalid client_salt base64");
+                return;
+            };
+            if client_salt.len() != 32 {
+                tracing::warn!(
+                    "Rejected Zellij OPEN frame with invalid client_salt length {}",
+                    client_salt.len()
+                );
+                return;
+            }
+
             let tunnel_id = frame.tunnel_id.clone();
             let client_node_id = frame.client_node_id.clone();
             let relay_node_id = cfg.grant.node_id.clone();
 
-            // Synchronously register the tunnel channel BEFORE spawning so subsequent DATA/CLOSE
-            // frames on the gRPC stream are guaranteed to find this tunnel in strict FIFO order.
-            let (in_tx, mut in_rx) = mpsc::channel::<Option<Vec<u8>>>(1024);
-            if !frame.payload.is_empty() {
-                let _ = in_tx.try_send(Some(frame.payload));
+            if active_tunnels.lock().await.contains_key(&tunnel_id) {
+                tracing::warn!("Rejected duplicate Zellij OPEN for tunnel {}", tunnel_id);
+                return;
             }
-            active_tunnels
-                .lock()
-                .await
-                .insert(tunnel_id.clone(), in_tx);
 
+            let (relay_encap, shared_secret) =
+                match hybrid_kem_encapsulate(&client_eph_kem_pubkey) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::warn!(
+                            "Rejected Zellij OPEN for tunnel {} (KEM encapsulate failed): {}",
+                            tunnel_id,
+                            e
+                        );
+                        return;
+                    }
+                };
+            let mut relay_salt = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut relay_salt);
+
+            let ack = ZellijOpenAck {
+                relay_kem_encapsulation_b64: URL_SAFE_NO_PAD.encode(&relay_encap),
+                relay_salt_b64: URL_SAFE_NO_PAD.encode(relay_salt),
+            };
+            let grant = coord.current_grant().await;
+            let mut ack_frame = ZellijTunnelFrame {
+                tunnel_id: tunnel_id.clone(),
+                relay_node_id: relay_node_id.clone(),
+                client_node_id: client_node_id.clone(),
+                frame_type: ZellijFrameType::OpenAck as i32,
+                payload: ack.to_bytes(),
+                error_message: String::new(),
+                sender_grant: Some(grant),
+                sender_signature: Vec::new(),
+                seq: 0,
+            };
+            if let Err(e) = sign_zellij_tunnel_frame(&mut ack_frame, &cfg.node_signing_key) {
+                tracing::warn!("Failed to sign Zellij OPEN_ACK: {}", e);
+                return;
+            }
+
+            let (c2r_key, r2c_key) = derive_zellij_tunnel_keys(
+                &tunnel_id,
+                &client_node_id,
+                &relay_node_id,
+                &shared_secret,
+                &frame.sender_signature,
+                &ack_frame.sender_signature,
+                &client_salt,
+                &relay_salt,
+            );
+
+            // Register the tunnel BEFORE sending OPEN_ACK so subsequent encrypted DATA/CLOSE
+            // frames on the gRPC stream find this tunnel in strict FIFO order.
+            let (in_tx, mut in_rx) = mpsc::channel::<Option<Vec<u8>>>(1024);
+            active_tunnels.lock().await.insert(
+                tunnel_id.clone(),
+                ActiveRelayedTunnel {
+                    tx: in_tx,
+                    c2r_key,
+                    expected_c2r_seq: 0,
+                },
+            );
+
+            if outbound_tx
+                .send(RelayStreamMessage {
+                    payload: Some(RelayOutPayload::ZellijFrame(ack_frame)),
+                })
+                .await
+                .is_err()
+            {
+                active_tunnels.lock().await.remove(&tunnel_id);
+                return;
+            }
+
+            // Defer connecting to local zellij web until the first decrypted DATA frame arrives.
             tokio::spawn(async move {
+                let mut r2c_seq = 0u64;
                 let Some(Some(first_req_chunk)) = in_rx.recv().await else {
                     active_tunnels.lock().await.remove(&tunnel_id);
                     return;
@@ -1184,40 +1423,35 @@ async fn handle_incoming_zellij_frame(
                 if let Some(static_resp) = try_build_sshcast_asset_http_response(&first_req_chunk)
                 {
                     for chunk in static_resp.chunks(16384) {
-                        if outbound_tx
-                            .send(RelayStreamMessage {
-                                payload: Some(RelayOutPayload::ZellijFrame(ZellijTunnelFrame {
-                                    tunnel_id: tunnel_id.clone(),
-                                    relay_node_id: relay_node_id.clone(),
-                                    client_node_id: client_node_id.clone(),
-                                    frame_type: ZellijFrameType::Data as i32,
-                                    payload: chunk.to_vec(),
-                                    error_message: String::new(),
-                                    sender_grant: None,
-                                    sender_signature: Vec::new(),
-                                })),
-                            })
-                            .await
-                            .is_err()
+                        if !send_encrypted_zellij_frame(
+                            &outbound_tx,
+                            &r2c_key,
+                            &mut r2c_seq,
+                            &tunnel_id,
+                            &relay_node_id,
+                            &client_node_id,
+                            ZellijFrameType::Data,
+                            chunk,
+                            String::new(),
+                        )
+                        .await
                         {
                             break;
                         }
                     }
                     active_tunnels.lock().await.remove(&tunnel_id);
-                    let _ = outbound_tx
-                        .send(RelayStreamMessage {
-                            payload: Some(RelayOutPayload::ZellijFrame(ZellijTunnelFrame {
-                                tunnel_id,
-                                relay_node_id,
-                                client_node_id,
-                                frame_type: ZellijFrameType::Close as i32,
-                                payload: Vec::new(),
-                                error_message: String::new(),
-                                sender_grant: None,
-                                sender_signature: Vec::new(),
-                            })),
-                        })
-                        .await;
+                    let _ = send_encrypted_zellij_frame(
+                        &outbound_tx,
+                        &r2c_key,
+                        &mut r2c_seq,
+                        &tunnel_id,
+                        &relay_node_id,
+                        &client_node_id,
+                        ZellijFrameType::Close,
+                        b"",
+                        String::new(),
+                    )
+                    .await;
                     return;
                 }
 
@@ -1225,20 +1459,18 @@ async fn handle_incoming_zellij_frame(
                     Ok(c) => c,
                     Err(e) => {
                         active_tunnels.lock().await.remove(&tunnel_id);
-                        let _ = outbound_tx
-                            .send(RelayStreamMessage {
-                                payload: Some(RelayOutPayload::ZellijFrame(ZellijTunnelFrame {
-                                    tunnel_id,
-                                    relay_node_id,
-                                    client_node_id,
-                                    frame_type: ZellijFrameType::Close as i32,
-                                    payload: Vec::new(),
-                                    error_message: format!("failed to start zellij web: {e}"),
-                                    sender_grant: None,
-                                    sender_signature: Vec::new(),
-                                })),
-                            })
-                            .await;
+                        let _ = send_encrypted_zellij_frame(
+                            &outbound_tx,
+                            &r2c_key,
+                            &mut r2c_seq,
+                            &tunnel_id,
+                            &relay_node_id,
+                            &client_node_id,
+                            ZellijFrameType::Close,
+                            b"",
+                            format!("failed to start zellij web: {e}"),
+                        )
+                        .await;
                         return;
                     }
                 };
@@ -1248,22 +1480,18 @@ async fn handle_incoming_zellij_frame(
                     Ok(s) => s,
                     Err(e) => {
                         active_tunnels.lock().await.remove(&tunnel_id);
-                        let _ = outbound_tx
-                            .send(RelayStreamMessage {
-                                payload: Some(RelayOutPayload::ZellijFrame(ZellijTunnelFrame {
-                                    tunnel_id,
-                                    relay_node_id,
-                                    client_node_id,
-                                    frame_type: ZellijFrameType::Close as i32,
-                                    payload: Vec::new(),
-                                    error_message: format!(
-                                        "failed to connect to zellij web on {addr}: {e}"
-                                    ),
-                                    sender_grant: None,
-                                    sender_signature: Vec::new(),
-                                })),
-                            })
-                            .await;
+                        let _ = send_encrypted_zellij_frame(
+                            &outbound_tx,
+                            &r2c_key,
+                            &mut r2c_seq,
+                            &tunnel_id,
+                            &relay_node_id,
+                            &client_node_id,
+                            ZellijFrameType::Close,
+                            b"",
+                            format!("failed to connect to zellij web on {addr}: {e}"),
+                        )
+                        .await;
                         return;
                     }
                 };
@@ -1315,23 +1543,18 @@ async fn handle_incoming_zellij_frame(
                             if is_ws {
                                 rewrite_websocket_normal_close_to_4001(&mut payload);
                             }
-                            if outbound_tx
-                                .send(RelayStreamMessage {
-                                    payload: Some(RelayOutPayload::ZellijFrame(
-                                        ZellijTunnelFrame {
-                                            tunnel_id: tunnel_id.clone(),
-                                            relay_node_id: relay_node_id.clone(),
-                                            client_node_id: client_node_id.clone(),
-                                            frame_type: ZellijFrameType::Data as i32,
-                                            payload,
-                                            error_message: String::new(),
-                                            sender_grant: None,
-                                            sender_signature: Vec::new(),
-                                        },
-                                    )),
-                                })
-                                .await
-                                .is_err()
+                            if !send_encrypted_zellij_frame(
+                                &outbound_tx,
+                                &r2c_key,
+                                &mut r2c_seq,
+                                &tunnel_id,
+                                &relay_node_id,
+                                &client_node_id,
+                                ZellijFrameType::Data,
+                                &payload,
+                                String::new(),
+                            )
+                            .await
                             {
                                 break;
                             }
@@ -1339,32 +1562,82 @@ async fn handle_incoming_zellij_frame(
                     }
                 }
                 active_tunnels.lock().await.remove(&tunnel_id);
-                let _ = outbound_tx
-                    .send(RelayStreamMessage {
-                        payload: Some(RelayOutPayload::ZellijFrame(ZellijTunnelFrame {
-                            tunnel_id,
-                            relay_node_id,
-                            client_node_id,
-                            frame_type: ZellijFrameType::Close as i32,
-                            payload: Vec::new(),
-                            error_message: String::new(),
-                            sender_grant: None,
-                            sender_signature: Vec::new(),
-                        })),
-                    })
-                    .await;
+                let _ = send_encrypted_zellij_frame(
+                    &outbound_tx,
+                    &r2c_key,
+                    &mut r2c_seq,
+                    &tunnel_id,
+                    &relay_node_id,
+                    &client_node_id,
+                    ZellijFrameType::Close,
+                    b"",
+                    String::new(),
+                )
+                .await;
             });
         }
-        ZellijFrameType::Data => {
-            let tx_opt = active_tunnels.lock().await.get(&frame.tunnel_id).cloned();
-            if let Some(tx) = tx_opt {
-                let _ = tx.send(Some(frame.payload)).await;
-            }
-        }
-        ZellijFrameType::Close => {
-            let tx_opt = active_tunnels.lock().await.remove(&frame.tunnel_id);
-            if let Some(tx) = tx_opt {
-                let _ = tx.send(None).await;
+        ZellijFrameType::Data | ZellijFrameType::Close => {
+            let decrypted_res = {
+                let mut guard = active_tunnels.lock().await;
+                let Some(state) = guard.get_mut(&frame.tunnel_id) else {
+                    return;
+                };
+                if frame.seq != state.expected_c2r_seq {
+                    tracing::warn!(
+                        "Zellij tunnel {} sequence mismatch on {:?}: got {}, expected {}; closing tunnel",
+                        frame.tunnel_id,
+                        frame_type,
+                        frame.seq,
+                        state.expected_c2r_seq
+                    );
+                    let removed = guard.remove(&frame.tunnel_id);
+                    Err(removed.map(|s| s.tx))
+                } else {
+                    match open_zellij_tunnel_frame(
+                        &state.c2r_key,
+                        &frame.tunnel_id,
+                        frame.frame_type,
+                        ZELLIJ_DIR_C2R,
+                        frame.seq,
+                        &frame.payload,
+                    ) {
+                        Ok(pt) => match state.expected_c2r_seq.checked_add(1) {
+                            Some(next_seq) => {
+                                state.expected_c2r_seq = next_seq;
+                                if frame_type == ZellijFrameType::Close {
+                                    let removed = guard.remove(&frame.tunnel_id);
+                                    Ok((removed.map(|s| s.tx), None))
+                                } else {
+                                    Ok((Some(state.tx.clone()), Some(pt)))
+                                }
+                            }
+                            None => {
+                                let removed = guard.remove(&frame.tunnel_id);
+                                Err(removed.map(|s| s.tx))
+                            }
+                        },
+                        Err(e) => {
+                            tracing::warn!(
+                                "Zellij tunnel {} AEAD decryption failed on {:?} (seq={}): {}; closing tunnel",
+                                frame.tunnel_id,
+                                frame_type,
+                                frame.seq,
+                                e
+                            );
+                            let removed = guard.remove(&frame.tunnel_id);
+                            Err(removed.map(|s| s.tx))
+                        }
+                    }
+                }
+            };
+            match decrypted_res {
+                Ok((Some(tx), item)) => {
+                    let _ = tx.send(item).await;
+                }
+                Err(Some(tx)) => {
+                    let _ = tx.send(None).await;
+                }
+                _ => {}
             }
         }
         _ => {}
@@ -1419,14 +1692,10 @@ async fn run_single_coordinator_relay_stream(
         .await?;
 
     let initial_sessions = discover_zellij_sessions_async().await;
+    let initial_status = build_signed_zellij_status(&coord, initial_sessions.clone()).await?;
     out_tx
         .send(RelayStreamMessage {
-            payload: Some(RelayOutPayload::ZellijStatus(RelayZellijStatus {
-                node_id: cfg.grant.node_id.clone(),
-                zellij_enabled: true,
-                sessions: initial_sessions.clone(),
-                updated_at_unix_ms: now_unix_ms(),
-            })),
+            payload: Some(RelayOutPayload::ZellijStatus(initial_status)),
         })
         .await?;
 
@@ -1453,7 +1722,7 @@ async fn run_single_coordinator_relay_stream(
         initial_sessions.len()
     );
 
-    let active_tunnels: Arc<Mutex<HashMap<String, mpsc::Sender<Option<Vec<u8>>>>>> =
+    let active_tunnels: Arc<Mutex<HashMap<String, ActiveRelayedTunnel>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let mut last_sessions = initial_sessions;
     let mut status_ticker = tokio::time::interval(Duration::from_secs(10));
@@ -1470,14 +1739,16 @@ async fn run_single_coordinator_relay_stream(
                 let current = discover_zellij_sessions_async().await;
                 if current != last_sessions {
                     last_sessions = current.clone();
-                    let _ = out_tx.send(RelayStreamMessage {
-                        payload: Some(RelayOutPayload::ZellijStatus(RelayZellijStatus {
-                            node_id: cfg.grant.node_id.clone(),
-                            zellij_enabled: true,
-                            sessions: current,
-                            updated_at_unix_ms: now_unix_ms(),
-                        })),
-                    }).await;
+                    match build_signed_zellij_status(&coord, current).await {
+                        Ok(status) => {
+                            let _ = out_tx.send(RelayStreamMessage {
+                                payload: Some(RelayOutPayload::ZellijStatus(status)),
+                            }).await;
+                        }
+                        Err(e) => {
+                            tracing::warn!("Failed to encrypt/sign RelayZellijStatus: {}", e);
+                        }
+                    }
                 }
             }
             msg_res = inbound.message() => {
@@ -1499,14 +1770,16 @@ async fn run_single_coordinator_relay_stream(
                     Some(ServerInPayload::RefreshSessions(true)) => {
                         let current = discover_zellij_sessions_async().await;
                         last_sessions = current.clone();
-                        let _ = out_tx.send(RelayStreamMessage {
-                            payload: Some(RelayOutPayload::ZellijStatus(RelayZellijStatus {
-                                node_id: cfg.grant.node_id.clone(),
-                                zellij_enabled: true,
-                                sessions: current,
-                                updated_at_unix_ms: now_unix_ms(),
-                            })),
-                        }).await;
+                        match build_signed_zellij_status(&coord, current).await {
+                            Ok(status) => {
+                                let _ = out_tx.send(RelayStreamMessage {
+                                    payload: Some(RelayOutPayload::ZellijStatus(status)),
+                                }).await;
+                            }
+                            Err(e) => {
+                                tracing::warn!("Failed to encrypt/sign RelayZellijStatus: {}", e);
+                            }
+                        }
                     }
                     Some(ServerInPayload::ZellijFrame(frame)) => {
                         handle_incoming_zellij_frame(
@@ -1585,6 +1858,7 @@ pub async fn run_zellij_relay_worker_with_client(
         .iter()
         .any(|s| sshcast_proto::dns::is_dns_discovery_entry(s).is_some());
     let configured_servers = cfg.servers.clone();
+    let dns_servers = cfg.dns_servers.clone();
     let web_mgr = Arc::new(ZellijWebManager::new(cfg.zellij_web_port));
 
     let mut active_workers: HashMap<String, (watch::Sender<bool>, tokio::task::JoinHandle<()>)> =
@@ -1592,9 +1866,12 @@ pub async fn run_zellij_relay_worker_with_client(
 
     let initial_discovery = {
         let s = configured_servers.clone();
-        tokio::task::spawn_blocking(move || sshcast_proto::dns::resolve_swarm_discovery(&s))
-            .await
-            .unwrap_or_default()
+        let d = dns_servers.clone();
+        tokio::task::spawn_blocking(move || {
+            sshcast_proto::dns::resolve_swarm_discovery_with_dns(&s, &d)
+        })
+        .await
+        .unwrap_or_default()
     };
     if let Some(op_url) = initial_discovery.operator_url {
         coord.update_operator_url(op_url).await;
@@ -1625,8 +1902,9 @@ pub async fn run_zellij_relay_worker_with_client(
             }
             _ = dns_ticker.tick(), if has_dns_discovery => {
                 let s = configured_servers.clone();
+                let d = dns_servers.clone();
                 let discovery = tokio::task::spawn_blocking(move || {
-                    sshcast_proto::dns::resolve_swarm_discovery(&s)
+                    sshcast_proto::dns::resolve_swarm_discovery_with_dns(&s, &d)
                 })
                 .await
                 .unwrap_or_default();
@@ -1677,5 +1955,358 @@ pub async fn run_zellij_relay_worker_with_client(
     for (_, (stop_tx, handle)) in active_workers {
         let _ = stop_tx.send(true);
         let _ = handle.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sshcast_proto::crypto::{
+        sign_node_grant, verify_relay_zellij_status, IdentitySigningKey,
+    };
+    use sshcast_proto::e2ee::{derive_user_e2ee_keys, HybridKemKeypair};
+    use sshcast_proto::v1::NodeGrant;
+
+    fn make_test_coord_and_user() -> (
+        Arc<CoordinatorClient>,
+        IdentitySigningKey,
+        sshcast_proto::e2ee::UserE2eeKeys,
+        NodeGrant,
+        IdentitySigningKey,
+    ) {
+        let user_sk = IdentitySigningKey::from_v2_master_seed(&[0x31; 48]);
+        let user_e2ee = derive_user_e2ee_keys(&*user_sk.seed_bytes());
+        let relay_sk = IdentitySigningKey::from_v2_master_seed(&[0x32; 48]);
+        let client_sk = IdentitySigningKey::from_v2_master_seed(&[0x33; 48]);
+        let now_sec = now_unix_sec();
+
+        let mut relay_grant = NodeGrant {
+            user_id: String::new(),
+            user_pubkey: Vec::new(),
+            node_id: "relay-z.local".to_string(),
+            role: NodeRole::Relay as i32,
+            node_pubkey: relay_sk.public_key_bytes(),
+            issued_at_unix_sec: now_sec - 60,
+            expires_at_unix_sec: 0,
+            user_signature: Vec::new(),
+            user_cert: None,
+            user_enc_pubkey: user_e2ee.user_enc_keypair.public_key_bytes(),
+        };
+        sign_node_grant(&mut relay_grant, &user_sk);
+
+        let mut client_grant = NodeGrant {
+            user_id: String::new(),
+            user_pubkey: Vec::new(),
+            node_id: "client-z.local".to_string(),
+            role: NodeRole::Client as i32,
+            node_pubkey: client_sk.public_key_bytes(),
+            issued_at_unix_sec: now_sec - 60,
+            expires_at_unix_sec: 0,
+            user_signature: Vec::new(),
+            user_cert: None,
+            user_enc_pubkey: user_e2ee.user_enc_keypair.public_key_bytes(),
+        };
+        sign_node_grant(&mut client_grant, &user_sk);
+
+        let cfg = RelayConfig {
+            servers: vec!["http://127.0.0.1:1".to_string()],
+            node_signing_key: relay_sk,
+            grant: relay_grant,
+            identities_key: *user_e2ee.identities_key,
+            socket_path: PathBuf::from("/tmp/unused-zellij-test.sock"),
+            idle_timeout_secs: 0,
+            key_cache_ttl_secs: 60,
+            pubkey_cache_path: PathBuf::from("/tmp/unused-zellij-cache.json"),
+            connect_timeout_ms: 250,
+            sign_timeout_secs: 5,
+            include_cmdline: true,
+            include_cwd: true,
+            include_ancestors: true,
+            dns_servers: Vec::new(),
+            zellij_enabled: true,
+            zellij_web_port: 8082,
+            stun_servers: Vec::new(),
+            operator_url: None,
+            config_path: None,
+        };
+        (
+            Arc::new(CoordinatorClient::new(cfg)),
+            user_sk,
+            user_e2ee,
+            client_grant,
+            client_sk,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_build_signed_zellij_status_encrypts_and_verifies() {
+        let (coord, _user_sk, user_e2ee, _client_grant, _client_sk) = make_test_coord_and_user();
+        let sessions = vec![ZellijSessionInfo {
+            name: "secret-prod".to_string(),
+            created_info: "[Created 5m ago]".to_string(),
+            exited: false,
+        }];
+        let status = build_signed_zellij_status(&coord, sessions.clone())
+            .await
+            .unwrap();
+
+        assert!(!status.zellij_enabled);
+        assert!(status.sessions.is_empty());
+        verify_relay_zellij_status(&status, now_unix_sec()).unwrap();
+
+        let env = status.encrypted_status.as_ref().unwrap();
+        let aad = zellij_status_aad(
+            &status.node_id,
+            &coord.config().grant.user_pubkey,
+            status.updated_at_unix_ms,
+        );
+        let pt = user_e2ee
+            .user_enc_keypair
+            .open_hybrid_envelope(env, &aad)
+            .unwrap();
+        let decoded = RelayZellijStatusPayload::decode(pt.as_slice()).unwrap();
+        assert!(decoded.zellij_enabled);
+        assert_eq!(decoded.sessions, sessions);
+    }
+
+    #[tokio::test]
+    async fn test_relayed_zellij_tunnel_e2ee_and_seq_check() {
+        let (coord, _user_sk, _user_e2ee, client_grant, client_sk) = make_test_coord_and_user();
+        let web_mgr = Arc::new(ZellijWebManager::new(18089));
+        let active_tunnels = Arc::new(Mutex::new(HashMap::new()));
+        let (out_tx, mut out_rx) = mpsc::channel::<RelayStreamMessage>(64);
+
+        let eph = HybridKemKeypair::generate();
+        let client_salt = [0x5au8; 32];
+        let open_init = ZellijOpenInit {
+            client_eph_kem_pubkey_b64: URL_SAFE_NO_PAD.encode(eph.public_key_slice()),
+            client_salt_b64: URL_SAFE_NO_PAD.encode(client_salt),
+        };
+        let mut open_frame = ZellijTunnelFrame {
+            tunnel_id: "tun-1".to_string(),
+            relay_node_id: "relay-z.local".to_string(),
+            client_node_id: "client-z.local".to_string(),
+            frame_type: ZellijFrameType::Open as i32,
+            payload: open_init.to_bytes(),
+            error_message: String::new(),
+            sender_grant: Some(client_grant.clone()),
+            sender_signature: Vec::new(),
+            seq: 0,
+        };
+        sign_zellij_tunnel_frame(&mut open_frame, &client_sk).unwrap();
+
+        handle_incoming_zellij_frame(
+            open_frame.clone(),
+            Arc::clone(&coord),
+            Arc::clone(&web_mgr),
+            Arc::clone(&active_tunnels),
+            out_tx.clone(),
+        )
+        .await;
+
+        let ack_msg = out_rx.recv().await.unwrap();
+        let Some(RelayOutPayload::ZellijFrame(ack_frame)) = ack_msg.payload else {
+            panic!("expected OpenAck frame");
+        };
+        assert_eq!(ack_frame.frame_type, ZellijFrameType::OpenAck as i32);
+        verify_zellij_tunnel_frame(
+            &ack_frame,
+            NodeRole::Relay,
+            &coord.config().grant.user_pubkey,
+            now_unix_sec(),
+        )
+        .unwrap();
+
+        let ack = ZellijOpenAck::from_bytes(&ack_frame.payload).unwrap();
+        let encap = URL_SAFE_NO_PAD
+            .decode(ack.relay_kem_encapsulation_b64.trim_end_matches('='))
+            .unwrap();
+        let relay_salt = URL_SAFE_NO_PAD
+            .decode(ack.relay_salt_b64.trim_end_matches('='))
+            .unwrap();
+        let ss = eph.decapsulate(&encap).unwrap();
+        let (c2r_key, r2c_key) = derive_zellij_tunnel_keys(
+            "tun-1",
+            "client-z.local",
+            "relay-z.local",
+            &ss,
+            &open_frame.sender_signature,
+            &ack_frame.sender_signature,
+            &client_salt,
+            &relay_salt,
+        );
+
+        let req_bytes =
+            b"GET /__sshcast/sshcast-fonts.css HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let ct_req = seal_zellij_tunnel_frame(
+            &c2r_key,
+            "tun-1",
+            ZellijFrameType::Data as i32,
+            ZELLIJ_DIR_C2R,
+            0,
+            req_bytes,
+        );
+        handle_incoming_zellij_frame(
+            ZellijTunnelFrame {
+                tunnel_id: "tun-1".to_string(),
+                relay_node_id: "relay-z.local".to_string(),
+                client_node_id: "client-z.local".to_string(),
+                frame_type: ZellijFrameType::Data as i32,
+                payload: ct_req,
+                error_message: String::new(),
+                sender_grant: None,
+                sender_signature: Vec::new(),
+                seq: 0,
+            },
+            Arc::clone(&coord),
+            Arc::clone(&web_mgr),
+            Arc::clone(&active_tunnels),
+            out_tx.clone(),
+        )
+        .await;
+
+        let mut resp_bytes = Vec::new();
+        let mut expected_r2c_seq = 0u64;
+        let mut saw_close = false;
+        while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await
+        {
+            let Some(RelayOutPayload::ZellijFrame(f)) = msg.payload else {
+                panic!("unexpected message");
+            };
+            assert_eq!(f.seq, expected_r2c_seq);
+            let pt = open_zellij_tunnel_frame(
+                &r2c_key,
+                "tun-1",
+                f.frame_type,
+                ZELLIJ_DIR_R2C,
+                f.seq,
+                &f.payload,
+            )
+            .unwrap();
+            expected_r2c_seq += 1;
+            if f.frame_type == ZellijFrameType::Data as i32 {
+                resp_bytes.extend_from_slice(&pt);
+            } else if f.frame_type == ZellijFrameType::Close as i32 {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close);
+        let resp_str = String::from_utf8(resp_bytes).unwrap();
+        assert!(resp_str.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp_str.contains("Symbols Nerd Font Mono"));
+
+        // Verify out-of-order seq closes and removes tunnel
+        let mut open2 = open_frame.clone();
+        open2.tunnel_id = "tun-seq".to_string();
+        open2.sender_signature.clear();
+        sign_zellij_tunnel_frame(&mut open2, &client_sk).unwrap();
+        handle_incoming_zellij_frame(
+            open2,
+            Arc::clone(&coord),
+            Arc::clone(&web_mgr),
+            Arc::clone(&active_tunnels),
+            out_tx.clone(),
+        )
+        .await;
+        let _ = out_rx.recv().await.unwrap();
+        assert!(active_tunnels.lock().await.contains_key("tun-seq"));
+
+        handle_incoming_zellij_frame(
+            ZellijTunnelFrame {
+                tunnel_id: "tun-seq".to_string(),
+                relay_node_id: "relay-z.local".to_string(),
+                client_node_id: "client-z.local".to_string(),
+                frame_type: ZellijFrameType::Data as i32,
+                payload: vec![0xaa; 32],
+                error_message: String::new(),
+                sender_grant: None,
+                sender_signature: Vec::new(),
+                seq: 1, // expected 0
+            },
+            Arc::clone(&coord),
+            Arc::clone(&web_mgr),
+            Arc::clone(&active_tunnels),
+            out_tx,
+        )
+        .await;
+        assert!(!active_tunnels.lock().await.contains_key("tun-seq"));
+    }
+
+    #[tokio::test]
+    async fn test_direct_p2p_handshake_and_aead_stream() {
+        let offer_kp = HybridKemKeypair::generate();
+        let offer = P2pEndpointHandshake::new(
+            vec!["127.0.0.1:1234".to_string()],
+            vec![],
+            offer_kp.public_key_slice(),
+        );
+        let offer_sig = b"mock-offer-sig";
+        let relay_cands = P2pCandidatesPayload {
+            tcp_candidates: vec!["127.0.0.1:5678".to_string()],
+            udp_candidates: vec![],
+        };
+        let (answer, relay_master) =
+            P2pAnswerHandshake::seal_from_offer("p2p-1", &offer, offer_sig, &relay_cands).unwrap();
+        let (opened_cands, client_master) = answer
+            .open_with_offer_key("p2p-1", &offer_kp, offer_sig)
+            .unwrap();
+        assert_eq!(opened_cands, relay_cands);
+        assert_eq!(&*relay_master, &*client_master);
+
+        let web_mgr = Arc::new(ZellijWebManager::new(18090));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 1. Valid direct P2P stream fetches static asset over AEAD framing
+        let rm1 = relay_master.clone();
+        let wm1 = Arc::clone(&web_mgr);
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            handle_direct_p2p_tcp_stream(sock, wm1, rm1).await.unwrap();
+            // 2. Invalid auth token is rejected
+            let (bad_sock, _) = listener.accept().await.unwrap();
+            handle_direct_p2p_tcp_stream(bad_sock, Arc::clone(&web_mgr), relay_master).await
+        });
+
+        let mut cli = TcpStream::connect(addr).await.unwrap();
+        let client_salt = [0x12u8; 32];
+        cli.write_all(&client_salt).await.unwrap();
+        let mut relay_salt = [0u8; 32];
+        cli.read_exact(&mut relay_salt).await.unwrap();
+        let (c2r_auth, r2c_auth, c2r_key, r2c_key) =
+            derive_p2p_connection_keys(&client_master, &client_salt, &relay_salt);
+        cli.write_all(&*c2r_auth).await.unwrap();
+        let mut got_r2c_auth = [0u8; 32];
+        cli.read_exact(&mut got_r2c_auth).await.unwrap();
+        assert_eq!(got_r2c_auth, *r2c_auth);
+
+        let mut cli_tx = P2pAeadStreamState::new(*c2r_key, ZELLIJ_DIR_C2R);
+        let mut cli_rx = P2pAeadStreamState::new(*r2c_key, ZELLIJ_DIR_R2C);
+        write_p2p_aead_bytes(
+            &mut cli,
+            &mut cli_tx,
+            b"GET /__sshcast/sshcast-fonts.css HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let resp = read_p2p_aead_frame(&mut cli, &mut cli_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let resp_str = String::from_utf8(resp).unwrap();
+        assert!(resp_str.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp_str.contains("Iosevka Term"));
+        drop(cli);
+
+        let mut bad_cli = TcpStream::connect(addr).await.unwrap();
+        bad_cli.write_all(&[0x34u8; 32]).await.unwrap();
+        let mut bad_rsalt = [0u8; 32];
+        bad_cli.read_exact(&mut bad_rsalt).await.unwrap();
+        bad_cli.write_all(&[0xffu8; 32]).await.unwrap();
+        drop(bad_cli);
+
+        let err = srv.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("invalid P2P client auth token"));
     }
 }

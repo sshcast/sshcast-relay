@@ -1,16 +1,22 @@
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use prost::Message;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sshcast_proto::crypto::{create_node_auth, sign_sign_request};
+use sshcast_proto::crypto::{create_node_auth, sign_sign_request, verify_sign_response};
+use sshcast_proto::e2ee::{
+    derive_key_routing_tag, identities_aad, open_symmetric_envelope, seal_hybrid_envelope,
+    sign_request_aad, sign_response_aad, HybridKemKeypair,
+};
 use sshcast_proto::ssh::parse_ssh_auth_context;
 use sshcast_proto::v1::sshcast_service_client::SshcastServiceClient;
 use sshcast_proto::v1::{
     GetIdentitiesRequest, GetIdentitiesResponse, NodeGrant, ProcessContext, PublicKey,
-    SshAuthContext, SignRequest, SignResponse,
+    PublicKeyListPayload, SignRequest, SignRequestPayload, SignResponse, SignResponsePayload,
+    SshAuthContext,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -143,8 +149,9 @@ impl CoordinatorClient {
             return None;
         }
         let configured = self.cfg.servers.clone();
+        let dns_servers = self.cfg.dns_servers.clone();
         let discovery = tokio::task::spawn_blocking(move || {
-            sshcast_proto::dns::resolve_swarm_discovery(&configured)
+            sshcast_proto::dns::resolve_swarm_discovery_with_dns(&configured, &dns_servers)
         })
         .await
         .unwrap_or_default();
@@ -247,8 +254,9 @@ impl CoordinatorClient {
             }
         }
         let configured = self.cfg.servers.clone();
+        let dns_servers = self.cfg.dns_servers.clone();
         let discovery = tokio::task::spawn_blocking(move || {
-            sshcast_proto::dns::resolve_swarm_discovery(&configured)
+            sshcast_proto::dns::resolve_swarm_discovery_with_dns(&configured, &dns_servers)
         })
         .await
         .unwrap_or_default();
@@ -445,57 +453,167 @@ impl CoordinatorClient {
         flags: u32,
         process_context: &ProcessContext,
         ssh_auth_context: &SshAuthContext,
-    ) -> Result<SignRequest> {
+    ) -> Result<(SignRequest, HybridKemKeypair)> {
         let now_ms = Self::now_unix_ms();
         let grant = self.current_grant().await;
-        let auth = create_node_auth(
-            grant.clone(),
-            &self.cfg.node_signing_key,
-            now_ms,
-        )?;
-        let mut sign_req = SignRequest {
-            request_id,
-            timestamp_unix_ms: now_ms,
+        let auth = create_node_auth(grant.clone(), &self.cfg.node_signing_key, now_ms)?;
+        let reply_kem = HybridKemKeypair::generate();
+        let payload = SignRequestPayload {
             key_blob: key_blob.to_vec(),
             data: data.to_vec(),
             flags,
             process_context: Some(process_context.clone()),
             ssh_auth_context: Some(ssh_auth_context.clone()),
+            relay_reply_kem_pubkey: reply_kem.public_key_bytes(),
+        };
+        let mut payload_bytes = Vec::new();
+        payload
+            .encode(&mut payload_bytes)
+            .expect("prost encode cannot fail on Vec");
+        let key_tag = derive_key_routing_tag(&self.cfg.identities_key, key_blob);
+        let aad = sign_request_aad(
+            &request_id,
+            now_ms,
+            &grant.node_id,
+            &grant.user_pubkey,
+            &key_tag,
+        );
+        let env = seal_hybrid_envelope(&grant.user_enc_pubkey, &aad, &payload_bytes)
+            .map_err(|e| anyhow::anyhow!("failed to encrypt SignRequestPayload: {e}"))?;
+
+        let mut sign_req = SignRequest {
+            request_id,
+            timestamp_unix_ms: now_ms,
+            key_blob: Vec::new(),
+            data: Vec::new(),
+            flags: 0,
+            process_context: None,
+            ssh_auth_context: None,
             relay_grant: Some(grant),
             relay_signature: Vec::new(),
             auth: Some(auth),
+            key_tag: key_tag.to_vec(),
+            encrypted_payload: Some(env),
         };
         sign_sign_request(&mut sign_req, &self.cfg.node_signing_key)
             .context("failed to sign SignRequest with relay identity key")?;
-        Ok(sign_req)
+        Ok((sign_req, reply_kem))
     }
 
     async fn call_sign(
         &self,
         ch: Channel,
         sign_req: &SignRequest,
+        reply_kem: &HybridKemKeypair,
         url: &str,
-    ) -> std::result::Result<SignResponse, tonic::Status> {
+    ) -> std::result::Result<SignCallOutcome, tonic::Status> {
         let mut client = SshcastServiceClient::new(ch);
         let mut rpc_req = tonic::Request::new(sign_req.clone());
         rpc_req.set_timeout(Duration::from_secs(self.cfg.sign_timeout_secs));
         let t_sign = Instant::now();
         tracing::info!(
-            "Dispatching SignRequest {} to {}",
+            "Dispatching encrypted SignRequest {} to {}",
             sign_req.request_id,
             url
         );
-        let resp = client.sign(rpc_req).await?;
-        let inner = resp.into_inner();
+        let resp = client.sign(rpc_req).await?.into_inner();
+        let Some(ref env) = resp.encrypted_payload else {
+            // Never accept plaintext approved=true or signature_blob from coordinator.
+            let msg = if !resp.error_message.is_empty() {
+                format!(
+                    "coordinator {} could not route sign request: {}",
+                    url, resp.error_message
+                )
+            } else {
+                format!(
+                    "coordinator {} returned unencrypted SignResponse (v3 E2EE required)",
+                    url
+                )
+            };
+            tracing::info!(
+                "SignRequest {} returned without encrypted_payload from {} in {}ms",
+                sign_req.request_id,
+                url,
+                t_sign.elapsed().as_millis()
+            );
+            return Ok(SignCallOutcome::RoutingFailure(msg));
+        };
+
+        let now_sec = Self::now_unix_sec();
+        if let Err(e) = verify_sign_response(&resp, now_sec) {
+            return Ok(SignCallOutcome::InvalidResponse(format!(
+                "SignResponse signature/envelope verification failed from {}: {}",
+                url, e
+            )));
+        }
+        if resp.request_id != sign_req.request_id {
+            return Ok(SignCallOutcome::InvalidResponse(format!(
+                "SignResponse request_id mismatch from {} (got '{}', expected '{}')",
+                url, resp.request_id, sign_req.request_id
+            )));
+        }
+
+        let Some(relay_grant) = sign_req.relay_grant.as_ref() else {
+            return Ok(SignCallOutcome::InvalidResponse(
+                "internal error: SignRequest missing relay_grant".to_string(),
+            ));
+        };
+        let Some(client_grant) = resp.client_grant.as_ref() else {
+            return Ok(SignCallOutcome::InvalidResponse(
+                "SignResponse missing client_grant".to_string(),
+            ));
+        };
+        if client_grant.user_pubkey != relay_grant.user_pubkey {
+            return Ok(SignCallOutcome::InvalidResponse(format!(
+                "SignResponse user_pubkey mismatch from {}",
+                url
+            )));
+        }
+
+        let aad = sign_response_aad(
+            &sign_req.request_id,
+            &relay_grant.node_id,
+            &client_grant.node_id,
+            &relay_grant.user_pubkey,
+        );
+        let pt = match reply_kem.open_hybrid_envelope(env, &aad) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return Ok(SignCallOutcome::InvalidResponse(format!(
+                    "SignResponse AEAD decryption failed from {}: {}",
+                    url, e
+                )));
+            }
+        };
+        let payload = match SignResponsePayload::decode(pt.as_slice()) {
+            Ok(p) => p,
+            Err(e) => {
+                return Ok(SignCallOutcome::InvalidResponse(format!(
+                    "SignResponsePayload protobuf decode failed from {}: {}",
+                    url, e
+                )));
+            }
+        };
+
+        let decrypted = SignResponse {
+            request_id: sign_req.request_id.clone(),
+            approved: payload.approved,
+            signature_blob: payload.signature_blob,
+            error_message: payload.error_message,
+            handled_by_node_id: payload.handled_by_node_id,
+            encrypted_payload: None,
+            client_grant: resp.client_grant,
+            client_signature: resp.client_signature,
+        };
         tracing::info!(
-            "SignRequest {} returned from {} in {}ms (approved={}, handled_by={})",
+            "SignRequest {} returned encrypted response from {} in {}ms (approved={}, handled_by={})",
             sign_req.request_id,
             url,
             t_sign.elapsed().as_millis(),
-            inner.approved,
-            inner.handled_by_node_id
+            decrypted.approved,
+            decrypted.handled_by_node_id
         );
-        Ok(inner)
+        Ok(SignCallOutcome::Verified(decrypted))
     }
 
     async fn fetch_identities_remote(&self) -> Result<Vec<PublicKey>> {
@@ -539,7 +657,49 @@ impl CoordinatorClient {
             match res {
                 Ok(resp) => {
                     self.preferred_idx.store(idx, Ordering::Relaxed);
-                    let keys = resp.into_inner().keys;
+                    let grant = self.current_grant().await;
+                    let inner = resp.into_inner();
+                    let mut seen_blobs = HashSet::new();
+                    let mut keys = Vec::new();
+                    // Ignore plaintext inner.keys completely; only accept decrypted encrypted_key_sets.
+                    for entry in inner.encrypted_key_sets {
+                        let Some(ref env) = entry.encrypted_keys else {
+                            tracing::warn!(
+                                "Ignoring GetIdentities entry from workstation '{}' without encrypted_keys",
+                                entry.node_id
+                            );
+                            continue;
+                        };
+                        let aad = identities_aad(&grant.user_pubkey, &entry.node_id);
+                        let pt = match open_symmetric_envelope(&self.cfg.identities_key, env, &aad)
+                        {
+                            Ok(bytes) => bytes,
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Failed to decrypt GetIdentities entry from workstation '{}': {}",
+                                    entry.node_id,
+                                    e
+                                );
+                                continue;
+                            }
+                        };
+                        let payload = match PublicKeyListPayload::decode(pt.as_slice()) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Failed to decode PublicKeyListPayload from workstation '{}': {}",
+                                    entry.node_id,
+                                    e
+                                );
+                                continue;
+                            }
+                        };
+                        for k in payload.keys {
+                            if seen_blobs.insert(k.key_blob.clone()) {
+                                keys.push(k);
+                            }
+                        }
+                    }
                     // If this coordinator has keys or it's the only server, return immediately.
                     // If it returned 0 keys and there are other coordinators, check if another has keys cached.
                     if !keys.is_empty() || offset + 1 == num_servers {
@@ -560,8 +720,8 @@ impl CoordinatorClient {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no coordinator servers available")))
     }
 
-    /// Packages, cryptographically signs end-to-end with the relay's identity private key,
-    /// and dispatches a `SignRequest` to configured `sshcast-server` endpoints with failover.
+    /// Packages, encrypts end-to-end (v3 Hybrid P-384 + ML-KEM-768), signs with the relay's
+    /// identity private key, and dispatches a `SignRequest` to configured `sshcast-server` endpoints with failover.
     pub async fn sign_challenge(
         &self,
         key_blob: Vec<u8>,
@@ -573,7 +733,7 @@ impl CoordinatorClient {
 
         let request_id = generate_request_id();
         let ssh_auth_context = parse_ssh_auth_context(&data);
-        let mut sign_req = self
+        let (mut sign_req, mut reply_kem) = self
             .build_signed_sign_request(
                 request_id.clone(),
                 &key_blob,
@@ -604,7 +764,7 @@ impl CoordinatorClient {
                 }
             };
 
-            let mut res = self.call_sign(ch.clone(), &sign_req, url).await;
+            let mut res = self.call_sign(ch.clone(), &sign_req, &reply_kem, url).await;
             if let Err(ref status) = res {
                 if !renewed_on_auth_err
                     && matches!(
@@ -614,7 +774,7 @@ impl CoordinatorClient {
                 {
                     renewed_on_auth_err = true;
                     if self.maybe_renew_cert(true).await {
-                        sign_req = self
+                        let rebuilt = self
                             .build_signed_sign_request(
                                 request_id.clone(),
                                 &key_blob,
@@ -624,13 +784,15 @@ impl CoordinatorClient {
                                 &ssh_auth_context,
                             )
                             .await?;
-                        res = self.call_sign(ch, &sign_req, url).await;
+                        sign_req = rebuilt.0;
+                        reply_kem = rebuilt.1;
+                        res = self.call_sign(ch, &sign_req, &reply_kem, url).await;
                     }
                 }
             }
 
             match res {
-                Ok(inner) => {
+                Ok(SignCallOutcome::Verified(inner)) => {
                     if inner.approved {
                         self.preferred_idx.store(idx, Ordering::Relaxed);
                         return Ok(inner);
@@ -642,12 +804,19 @@ impl CoordinatorClient {
                     {
                         return Ok(inner);
                     }
-                    // Otherwise (e.g., no workstation connected to this coordinator), try next server if any.
+                    // Otherwise (e.g., no workstation matched on this coordinator), try next server if any.
                     last_err = Some(anyhow::anyhow!(
                         "coordinator {} could not route sign request: {}",
                         url,
                         inner.error_message
                     ));
+                }
+                Ok(SignCallOutcome::RoutingFailure(msg)) => {
+                    last_err = Some(anyhow::anyhow!("{msg}"));
+                }
+                Ok(SignCallOutcome::InvalidResponse(msg)) => {
+                    tracing::warn!("{}", msg);
+                    last_err = Some(anyhow::anyhow!("{msg}"));
                 }
                 Err(status) => {
                     self.invalidate_channel(url).await;
@@ -664,6 +833,12 @@ impl CoordinatorClient {
     }
 }
 
+enum SignCallOutcome {
+    Verified(SignResponse),
+    RoutingFailure(String),
+    InvalidResponse(String),
+}
+
 fn generate_request_id() -> String {
     let mut bytes = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut bytes);
@@ -672,7 +847,9 @@ fn generate_request_id() -> String {
 
 pub fn save_disk_pubkey_cache(path: &Path, keys: &[PublicKey]) -> Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
     }
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -692,7 +869,7 @@ pub fn save_disk_pubkey_cache(path: &Path, keys: &[PublicKey]) -> Result<()> {
         keys: entries,
     };
     let json = serde_json::to_vec_pretty(&file)?;
-    std::fs::write(path, json)?;
+    crate::config::write_file_atomic_0600(path, &json)?;
     Ok(())
 }
 

@@ -2,7 +2,7 @@
 %global rustflags_codegen_units 16
 
 Name:           sshcast-relay
-Version:        0.2.0
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Target Host Relay Daemon for Sshcast Roaming SSH Agent
 License:        MIT OR Apache-2.0
@@ -72,6 +72,9 @@ fi
 %config(noreplace) %{_sysconfdir}/fish/conf.d/sshcast-relay.fish
 
 %changelog
+* Thu Dec 31 2026 Paul Komkoff <i@stingr.net> - 0.3.0-1
+- Add v3 Hybrid P-384 + ML-KEM-768 end-to-end encryption for identities, sign RPCs, Zellij status, relayed tunnels, and direct P2P streams; add process context privacy opt-outs, OS-only DNS discovery override, STUN disable support, and atomic 0600 pubkey cache writes
+
 * Tue Dec 08 2026 Paul Komkoff <i@stingr.net> - 0.2.0-1
 - Migrate relay identity keys to Protocol v2 hybrid ECDSA P-384 + ML-DSA-65 (keeping Phase 2 legacy v1 sc1_ compatibility) and switch TLS to aws-lc-rs with post-quantum hybrid KEX
 

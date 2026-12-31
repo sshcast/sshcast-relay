@@ -30,9 +30,36 @@ pub fn verify_peer_cred(stream: &UnixStream, expected_uid: u32) -> Result<PeerCr
     Ok(PeerCred { uid, gid, pid })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessInspectOptions {
+    pub include_cmdline: bool,
+    pub include_cwd: bool,
+    pub include_ancestors: bool,
+}
+
+impl Default for ProcessInspectOptions {
+    fn default() -> Self {
+        Self {
+            include_cmdline: true,
+            include_cwd: true,
+            include_ancestors: true,
+        }
+    }
+}
+
 /// Inspects `/proc/<pid>` and walks up to `MAX_ANCESTOR_DEPTH` (6) parent levels to build a `ProcessContext`.
 pub fn inspect_process_context(hostname: &str, uid: u32, pid: u32) -> ProcessContext {
-    inspect_process_context_in_proc(Path::new("/proc"), hostname, uid, pid)
+    inspect_process_context_with_options(hostname, uid, pid, ProcessInspectOptions::default())
+}
+
+/// Inspects `/proc/<pid>` respecting caller privacy opt-outs.
+pub fn inspect_process_context_with_options(
+    hostname: &str,
+    uid: u32,
+    pid: u32,
+    opts: ProcessInspectOptions,
+) -> ProcessContext {
+    inspect_process_context_in_proc_with_options(Path::new("/proc"), hostname, uid, pid, opts)
 }
 
 /// Inspects `<proc_root>/<pid>` (injectable `/proc` root for unit testing) and walks up to 6 parent levels.
@@ -41,6 +68,23 @@ pub fn inspect_process_context_in_proc(
     hostname: &str,
     uid: u32,
     pid: u32,
+) -> ProcessContext {
+    inspect_process_context_in_proc_with_options(
+        proc_root,
+        hostname,
+        uid,
+        pid,
+        ProcessInspectOptions::default(),
+    )
+}
+
+/// Inspects `<proc_root>/<pid>` (injectable `/proc` root for unit testing) respecting privacy opt-outs.
+pub fn inspect_process_context_in_proc_with_options(
+    proc_root: &Path,
+    hostname: &str,
+    uid: u32,
+    pid: u32,
+    opts: ProcessInspectOptions,
 ) -> ProcessContext {
     if pid == 0 {
         return ProcessContext {
@@ -54,33 +98,44 @@ pub fn inspect_process_context_in_proc(
         };
     }
 
-    let direct = read_proc_entry(proc_root, pid);
-    let cwd = std::fs::read_link(proc_root.join(pid.to_string()).join("cwd"))
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let direct = read_proc_entry(proc_root, pid, opts.include_cmdline);
+    let cwd = if opts.include_cwd {
+        std::fs::read_link(proc_root.join(pid.to_string()).join("cwd"))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
-    let mut ancestors = Vec::with_capacity(MAX_ANCESTOR_DEPTH);
-    let mut curr_ppid = direct.ppid;
+    let mut ancestors = if opts.include_ancestors {
+        Vec::with_capacity(MAX_ANCESTOR_DEPTH)
+    } else {
+        Vec::new()
+    };
 
-    for _ in 0..MAX_ANCESTOR_DEPTH {
-        if curr_ppid <= 1 {
-            break;
+    if opts.include_ancestors {
+        let mut curr_ppid = direct.ppid;
+
+        for _ in 0..MAX_ANCESTOR_DEPTH {
+            if curr_ppid <= 1 {
+                break;
+            }
+            let anc = read_proc_entry(proc_root, curr_ppid, opts.include_cmdline);
+            if anc.comm.is_empty() && anc.cmdline.is_empty() {
+                break;
+            }
+            let next_ppid = anc.ppid;
+            ancestors.push(ProcessAncestor {
+                pid: curr_ppid,
+                comm: anc.comm,
+                cmdline: anc.cmdline,
+            });
+            if next_ppid == curr_ppid {
+                break;
+            }
+            curr_ppid = next_ppid;
         }
-        let anc = read_proc_entry(proc_root, curr_ppid);
-        if anc.comm.is_empty() && anc.cmdline.is_empty() {
-            break;
-        }
-        let next_ppid = anc.ppid;
-        ancestors.push(ProcessAncestor {
-            pid: curr_ppid,
-            comm: anc.comm,
-            cmdline: anc.cmdline,
-        });
-        if next_ppid == curr_ppid {
-            break;
-        }
-        curr_ppid = next_ppid;
     }
 
     ProcessContext {
@@ -101,7 +156,7 @@ struct ProcEntry {
     ppid: u32,
 }
 
-fn read_proc_entry(proc_root: &Path, pid: u32) -> ProcEntry {
+fn read_proc_entry(proc_root: &Path, pid: u32, include_cmdline: bool) -> ProcEntry {
     let dir = proc_root.join(pid.to_string());
     let mut entry = ProcEntry::default();
 
@@ -119,12 +174,14 @@ fn read_proc_entry(proc_root: &Path, pid: u32) -> ProcEntry {
         }
     }
 
-    if let Ok(cmd_bytes) = std::fs::read(dir.join("cmdline")) {
-        entry.cmdline = format_cmdline(&cmd_bytes);
-    }
+    if include_cmdline {
+        if let Ok(cmd_bytes) = std::fs::read(dir.join("cmdline")) {
+            entry.cmdline = format_cmdline(&cmd_bytes);
+        }
 
-    if entry.cmdline.is_empty() && !entry.comm.is_empty() {
-        entry.cmdline = entry.comm.clone();
+        if entry.cmdline.is_empty() && !entry.comm.is_empty() {
+            entry.cmdline = entry.comm.clone();
+        }
     }
 
     entry

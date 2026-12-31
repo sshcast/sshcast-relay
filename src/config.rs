@@ -5,9 +5,14 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use sshcast_proto::bundle::EnrollmentBundle;
 use sshcast_proto::crypto::{derive_user_id, IdentitySigningKey};
+use sshcast_proto::e2ee::validate_hybrid_kem_pubkey;
 use sshcast_proto::v1::NodeGrant;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
+
+fn default_true() -> bool {
+    true
+}
 
 fn default_idle_timeout_secs() -> u64 {
     900 // 15 minutes
@@ -44,6 +49,9 @@ pub struct RelayConfigFile {
     pub node_privkey_seed_b64: String,
     /// Base64 URL-safe encoded protobuf `NodeGrant` signed by the user's root key.
     pub grant_proto_b64: String,
+    /// Base64 URL-safe encoded 32-byte symmetric key for v3 E2EE identity decryption and routing tags.
+    #[serde(default)]
+    pub identities_key_b64: String,
     /// Optional Unix socket path override (defaults to `/run/user/$UID/sshcast.sock`).
     #[serde(default)]
     pub socket_path: Option<String>,
@@ -62,6 +70,18 @@ pub struct RelayConfigFile {
     /// Overall Sign RPC timeout in seconds (default: 65s).
     #[serde(default = "default_sign_timeout_secs")]
     pub sign_timeout_secs: u64,
+    /// Include caller command lines (`/proc/<pid>/cmdline`) in encrypted SignRequests (default: true).
+    #[serde(default = "default_true")]
+    pub include_cmdline: bool,
+    /// Include caller working directories (`/proc/<pid>/cwd`) in encrypted SignRequests (default: true).
+    #[serde(default = "default_true")]
+    pub include_cwd: bool,
+    /// Include parent process ancestry walks in encrypted SignRequests (default: true).
+    #[serde(default = "default_true")]
+    pub include_ancestors: bool,
+    /// Optional custom DNS server IPs/addresses for `_sshcast` TXT discovery (empty = OS DNS only).
+    #[serde(default)]
+    pub dns_servers: Vec<String>,
     /// Enable persistent Zellij Web session advertisement and tunneling (`zellij web` on 127.0.0.1).
     #[serde(default)]
     pub zellij_enabled: bool,
@@ -69,24 +89,30 @@ pub struct RelayConfigFile {
     #[serde(default = "default_zellij_web_port")]
     pub zellij_web_port: u16,
     /// STUN servers used for direct P2P hole-punching when a workstation connects to Zellij Web.
-    #[serde(default = "default_stun_servers")]
-    pub stun_servers: Vec<String>,
+    /// Omit to use defaults; set to `[]` to disable STUN queries completely.
+    #[serde(default)]
+    pub stun_servers: Option<Vec<String>>,
     /// Optional operator API base URL for automatic `UserCert` renewal (e.g. `https://op.sshcast.net`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator_url: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RelayConfig {
     pub servers: Vec<String>,
     pub node_signing_key: IdentitySigningKey,
     pub grant: NodeGrant,
+    pub identities_key: [u8; 32],
     pub socket_path: PathBuf,
     pub idle_timeout_secs: u64,
     pub key_cache_ttl_secs: u64,
     pub pubkey_cache_path: PathBuf,
     pub connect_timeout_ms: u64,
     pub sign_timeout_secs: u64,
+    pub include_cmdline: bool,
+    pub include_cwd: bool,
+    pub include_ancestors: bool,
+    pub dns_servers: Vec<String>,
     pub zellij_enabled: bool,
     pub zellij_web_port: u16,
     pub stun_servers: Vec<String>,
@@ -94,28 +120,99 @@ pub struct RelayConfig {
     pub config_path: Option<PathBuf>,
 }
 
+impl std::fmt::Debug for RelayConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayConfig")
+            .field("servers", &self.servers)
+            .field("node_signing_key", &self.node_signing_key)
+            .field("grant", &self.grant)
+            .field("identities_key", &"<redacted>")
+            .field("socket_path", &self.socket_path)
+            .field("idle_timeout_secs", &self.idle_timeout_secs)
+            .field("key_cache_ttl_secs", &self.key_cache_ttl_secs)
+            .field("pubkey_cache_path", &self.pubkey_cache_path)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("sign_timeout_secs", &self.sign_timeout_secs)
+            .field("include_cmdline", &self.include_cmdline)
+            .field("include_cwd", &self.include_cwd)
+            .field("include_ancestors", &self.include_ancestors)
+            .field("dns_servers", &self.dns_servers)
+            .field("zellij_enabled", &self.zellij_enabled)
+            .field("zellij_web_port", &self.zellij_web_port)
+            .field("stun_servers", &self.stun_servers)
+            .field("operator_url", &self.operator_url)
+            .field("config_path", &self.config_path)
+            .finish()
+    }
+}
+
+fn decode_identities_key_32(b64: &str) -> Result<[u8; 32]> {
+    let trimmed = b64.trim().trim_end_matches('=');
+    if trimmed.is_empty() {
+        anyhow::bail!(
+            "missing v3 E2EE identities_key_b64 (expected 32-byte key); please re-mint the relay enrollment bundle from a v0.3.0+ sshcast-client"
+        );
+    }
+    let decoded = Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(trimmed)
+            .context("invalid base64 in identities_key_b64; please re-mint the relay enrollment bundle from a v0.3.0+ sshcast-client")?,
+    );
+    if decoded.len() != 32 {
+        anyhow::bail!(
+            "invalid identities_key_b64 length {} (expected 32 bytes); please re-mint the relay enrollment bundle from a v0.3.0+ sshcast-client",
+            decoded.len()
+        );
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&decoded);
+    Ok(key)
+}
+
+fn validate_grant_user_enc_pubkey(grant: &NodeGrant) -> Result<()> {
+    validate_hybrid_kem_pubkey(&grant.user_enc_pubkey).map_err(|_| {
+        anyhow::anyhow!(
+            "missing or invalid v3 E2EE grant.user_enc_pubkey (got {} bytes, expected 1282-byte Hybrid P-384 + ML-KEM-768 key); please re-mint the relay enrollment bundle from a v0.3.0+ sshcast-client",
+            grant.user_enc_pubkey.len()
+        )
+    })
+}
+
 impl RelayConfigFile {
-    pub fn from_bundle(bundle: &EnrollmentBundle) -> Self {
+    pub fn from_bundle(bundle: &EnrollmentBundle) -> Result<Self> {
+        let raw_id_key = bundle.identities_key_b64.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "enrollment bundle is missing v3 E2EE identities_key_b64 (expected 32-byte key); please re-mint the relay enrollment bundle from a v0.3.0+ sshcast-client"
+            )
+        })?;
+        let _ = decode_identities_key_32(raw_id_key)?;
+        validate_grant_user_enc_pubkey(&bundle.grant)?;
+
         let mut grant_bytes = Vec::new();
         bundle
             .grant
             .encode(&mut grant_bytes)
             .expect("prost encode cannot fail on Vec");
-        Self {
+        Ok(Self {
             servers: bundle.servers.clone(),
             node_privkey_seed_b64: URL_SAFE_NO_PAD.encode(&*bundle.node_signing_key.seed_bytes()),
             grant_proto_b64: URL_SAFE_NO_PAD.encode(grant_bytes),
+            identities_key_b64: raw_id_key.trim().trim_end_matches('=').to_string(),
             socket_path: None,
             idle_timeout_secs: default_idle_timeout_secs(),
             key_cache_ttl_secs: default_key_cache_ttl_secs(),
             pubkey_cache_path: None,
             connect_timeout_ms: default_connect_timeout_ms(),
             sign_timeout_secs: default_sign_timeout_secs(),
+            include_cmdline: true,
+            include_cwd: true,
+            include_ancestors: true,
+            dns_servers: Vec::new(),
             zellij_enabled: false,
             zellij_web_port: default_zellij_web_port(),
-            stun_servers: default_stun_servers(),
+            stun_servers: Some(default_stun_servers()),
             operator_url: None,
-        }
+        })
     }
 }
 
@@ -156,6 +253,8 @@ impl RelayConfig {
             .context("invalid base64 in grant_proto_b64")?;
         let grant = NodeGrant::decode(grant_bytes.as_slice())
             .context("failed to decode NodeGrant protobuf")?;
+        validate_grant_user_enc_pubkey(&grant)?;
+        let identities_key = decode_identities_key_32(&file.identities_key_b64)?;
 
         let socket_path = match file.socket_path {
             Some(s) if !s.trim().is_empty() => PathBuf::from(s),
@@ -171,27 +270,44 @@ impl RelayConfig {
             .operator_url
             .and_then(|s| sshcast_proto::dns::normalize_coordinator_url(&s));
 
+        let dns_servers = file
+            .dns_servers
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let stun_servers = match file.stun_servers {
+            None => default_stun_servers(),
+            Some(list) => list
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        };
+
         Ok(Self {
             servers: file.servers,
             node_signing_key,
             grant,
+            identities_key,
             socket_path,
             idle_timeout_secs: file.idle_timeout_secs,
             key_cache_ttl_secs: file.key_cache_ttl_secs,
             pubkey_cache_path,
             connect_timeout_ms: file.connect_timeout_ms,
             sign_timeout_secs: file.sign_timeout_secs,
+            include_cmdline: file.include_cmdline,
+            include_cwd: file.include_cwd,
+            include_ancestors: file.include_ancestors,
+            dns_servers,
             zellij_enabled: file.zellij_enabled,
             zellij_web_port: if file.zellij_web_port == 0 {
                 default_zellij_web_port()
             } else {
                 file.zellij_web_port
             },
-            stun_servers: if file.stun_servers.is_empty() {
-                default_stun_servers()
-            } else {
-                file.stun_servers
-            },
+            stun_servers,
             operator_url,
             config_path: None,
         })
