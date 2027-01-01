@@ -1,0 +1,45 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1798707818,
+        "narHash": "sha256-TbqgSnCgbXo0j6r/7eFWSHj5cYQFL4CGfG7kNivfRgU=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "11059ad89cac3bcc4be50a035eeceb52e0545eec",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "sshcast-proto": "sshcast-proto"
+      }
+    },
+    "sshcast-proto": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798738844,
+        "narHash": "sha256-7Ga1rRfINSBWktFeU2mKzyLfvtpo9QnoXRKR23Qvmb0=",
+        "owner": "sshcast",
+        "repo": "sshcast-proto",
+        "rev": "2eec954db860b53b01dc579761c013b72b0f8e21",
+        "type": "github"
+      },
+      "original": {
+        "owner": "sshcast",
+        "ref": "v0.3.0",
+        "repo": "sshcast-proto",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

@@ -14,7 +14,7 @@ Ultra-low-footprint Linux Target Host Relay daemon for the **Sshcast** Roaming S
   ```bash
   sshcast-relay init --bundle sc2_...
   ```
-  Writes `~/.config/sshcast/relay.toml` (`0600`), prompts before overwriting an existing config (`--force` to skip), installs `~/.config/systemd/user/sshcast-relay.{socket,service}` if global RPM units are absent, enables `sshcast-relay.socket`, and restarts `sshcast-relay.service` if already running.
+  Writes `~/.config/sshcast/relay.toml` (`0600`), prompts before overwriting an existing config (`--force` to skip), installs `~/.config/systemd/user/sshcast-relay.{socket,service}` if global systemd user units are absent, enables `sshcast-relay.socket`, and restarts `sshcast-relay.service` if already running.
 
 ## Building & Fedora RPM Packaging (`tito`)
 
@@ -25,6 +25,21 @@ cargo test --offline
 # Build Fedora RPM via tito
 tito build --test --rpm
 ```
+
+## NixOS (Flake)
+
+Add this repository as a flake input and import `nixosModules.default`:
+
+```nix
+inputs.sshcast-relay.url = "github:sshcast/sshcast-relay";
+```
+
+```nix
+imports = [ inputs.sshcast-relay.nixosModules.default ];
+services.sshcast-relay.enable = true;
+```
+
+The module installs `/etc/systemd/user/sshcast-relay.{socket,service}` (and `sshcast-zellij-web.service` unless `services.sshcast-relay.zellijPackage = null`) without enabling them globally. Each user enrolls imperatively with `sshcast-relay init --bundle sc2_...` and toggles Zellij Web per-user with `sshcast-relay zellij enable` / `sshcast-relay zellij disable`.
 
 ## Security
 
