@@ -49,7 +49,19 @@ Also=sshcast-relay.socket
     )
 }
 
+pub fn default_global_systemd_user_dirs() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/usr/lib/systemd/user"),
+        PathBuf::from("/etc/systemd/user"),
+        PathBuf::from("/run/current-system/sw/lib/systemd/user"),
+    ]
+}
+
 pub fn render_systemd_zellij_web_service_unit(port: u16) -> String {
+    render_systemd_zellij_web_service_unit_with_bin(&resolve_zellij_binary_path(), port)
+}
+
+pub fn render_systemd_zellij_web_service_unit_with_bin(zellij_path: &str, port: u16) -> String {
     format!(
         r#"[Unit]
 Description=Sshcast Zellij Web Local Server
@@ -59,7 +71,7 @@ After=network.target
 [Service]
 Type=simple
 Environment=TERM=xterm-256color
-ExecStart=/usr/bin/zellij web --ip 127.0.0.1 --port {port}
+ExecStart={zellij_path} web --ip 127.0.0.1 --port {port}
 Restart=on-failure
 RestartSec=2
 KillMode=process
@@ -75,7 +87,7 @@ pub struct InitOptions {
     pub bundle_token: String,
     pub config_path: Option<PathBuf>,
     pub systemd_user_dir: Option<PathBuf>,
-    pub global_systemd_user_dir: PathBuf,
+    pub global_systemd_user_dirs: Vec<PathBuf>,
     pub skip_systemctl: bool,
     pub enable_zellij: bool,
     pub force: bool,
@@ -87,7 +99,7 @@ impl Default for InitOptions {
             bundle_token: String::new(),
             config_path: None,
             systemd_user_dir: None,
-            global_systemd_user_dir: PathBuf::from("/usr/lib/systemd/user"),
+            global_systemd_user_dirs: default_global_systemd_user_dirs(),
             skip_systemctl: false,
             enable_zellij: false,
             force: false,
@@ -111,6 +123,7 @@ pub struct InitOutcome {
     pub user_id: String,
     pub servers: Vec<String>,
     pub installed_local_units: bool,
+    pub global_systemd_user_dir: Option<PathBuf>,
     pub socket_unit_path: Option<PathBuf>,
     pub service_unit_path: Option<PathBuf>,
     pub overwrote_existing: bool,
@@ -317,14 +330,15 @@ where
         }
     }
 
-    let global_socket = opts.global_systemd_user_dir.join("sshcast-relay.socket");
-    let global_service = opts.global_systemd_user_dir.join("sshcast-relay.service");
+    let global_dir = opts.global_systemd_user_dirs.iter().find(|dir| {
+        dir.join("sshcast-relay.socket").exists() && dir.join("sshcast-relay.service").exists()
+    });
 
     let mut installed_local_units = false;
     let mut socket_unit_path = None;
     let mut service_unit_path = None;
 
-    if !global_socket.exists() || !global_service.exists() {
+    if global_dir.is_none() {
         let user_systemd_dir = match &opts.systemd_user_dir {
             Some(d) => d.clone(),
             None => default_systemd_user_dir()?,
@@ -469,6 +483,7 @@ where
         user_id: bundle.grant.user_id,
         servers: bundle.servers,
         installed_local_units,
+        global_systemd_user_dir: global_dir.cloned(),
         socket_unit_path,
         service_unit_path,
         overwrote_existing: existed,
@@ -485,9 +500,39 @@ fn default_systemd_user_dir() -> Result<PathBuf> {
     Ok(home_dir()?.join(".config").join("systemd").join("user"))
 }
 
+pub fn resolve_executable_in_path(name: &str, path_var: Option<&std::ffi::OsStr>) -> Option<String> {
+    let path_var = path_var?;
+    for dir in std::env::split_paths(path_var) {
+        let candidate = dir.join(name);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                if let Ok(s) = candidate.into_os_string().into_string() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_zellij_binary_path() -> String {
+    for candidate in ["/usr/bin/zellij", "/run/current-system/sw/bin/zellij"] {
+        if Path::new(candidate).exists() {
+            return candidate.to_string();
+        }
+    }
+    resolve_executable_in_path("zellij", std::env::var_os("PATH").as_deref())
+        .unwrap_or_else(|| "/usr/bin/zellij".to_string())
+}
+
 fn resolve_binary_path() -> String {
-    if Path::new("/usr/bin/sshcast-relay").exists() {
-        return "/usr/bin/sshcast-relay".to_string();
+    for candidate in [
+        "/usr/bin/sshcast-relay",
+        "/run/current-system/sw/bin/sshcast-relay",
+    ] {
+        if Path::new(candidate).exists() {
+            return candidate.to_string();
+        }
     }
     std::env::current_exe()
         .ok()

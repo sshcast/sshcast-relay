@@ -25,8 +25,9 @@ use sshcast_relay::agent::{
 use sshcast_relay::client::{load_disk_pubkey_cache, save_disk_pubkey_cache, CoordinatorClient};
 use sshcast_relay::config::{default_stun_servers, RelayConfig, RelayConfigFile};
 use sshcast_relay::init::{
-    prompt_overwrite_confirmation_io, run_init, run_init_with_confirm, ExistingConfigInfo,
-    InitOptions, ServiceAction,
+    prompt_overwrite_confirmation_io, render_systemd_zellij_web_service_unit_with_bin,
+    resolve_executable_in_path, run_init, run_init_with_confirm, ExistingConfigInfo, InitOptions,
+    ServiceAction,
 };
 use sshcast_relay::listener::{bind_standalone_socket, serve_with_listener};
 use sshcast_relay::proc_inspector::{
@@ -279,7 +280,7 @@ fn test_init_bundle_writes_config_and_conditional_systemd_units() {
         bundle_token: token.clone(),
         config_path: Some(cfg_path_1.clone()),
         systemd_user_dir: Some(user_systemd_1.clone()),
-        global_systemd_user_dir: fake_global_empty,
+        global_systemd_user_dirs: vec![fake_global_empty.clone()],
         skip_systemctl: true,
         enable_zellij: false,
         ..Default::default()
@@ -287,6 +288,7 @@ fn test_init_bundle_writes_config_and_conditional_systemd_units() {
     .unwrap();
 
     assert!(out1.installed_local_units);
+    assert_eq!(out1.global_systemd_user_dir, None);
     assert!(user_systemd_1.join("sshcast-relay.socket").exists());
     assert!(user_systemd_1.join("sshcast-relay.service").exists());
     assert!(user_systemd_1.join("sshcast-zellij-web.service").exists());
@@ -323,10 +325,10 @@ fn test_init_bundle_writes_config_and_conditional_systemd_units() {
     let user_systemd_2 = tmp.path().join("systemd-user-2");
 
     let out2 = run_init(&InitOptions {
-        bundle_token: token,
+        bundle_token: token.clone(),
         config_path: Some(cfg_path_2),
         systemd_user_dir: Some(user_systemd_2.clone()),
-        global_systemd_user_dir: fake_global_rpm,
+        global_systemd_user_dirs: vec![fake_global_rpm.clone()],
         skip_systemctl: true,
         enable_zellij: true,
         ..Default::default()
@@ -334,7 +336,53 @@ fn test_init_bundle_writes_config_and_conditional_systemd_units() {
     .unwrap();
 
     assert!(!out2.installed_local_units);
+    assert_eq!(out2.global_systemd_user_dir, Some(fake_global_rpm));
     assert!(!user_systemd_2.exists());
+
+    // Case 3: Units exist in a later global dir (e.g. NixOS /etc/systemd/user) -> does NOT write local units
+    let fake_etc_systemd_user = tmp.path().join("etc-systemd-user");
+    std::fs::create_dir_all(&fake_etc_systemd_user).unwrap();
+    std::fs::write(fake_etc_systemd_user.join("sshcast-relay.socket"), "[Socket]\n").unwrap();
+    std::fs::write(fake_etc_systemd_user.join("sshcast-relay.service"), "[Service]\n").unwrap();
+
+    let cfg_path_3 = tmp.path().join("cfg3").join("relay.toml");
+    let user_systemd_3 = tmp.path().join("systemd-user-3");
+
+    let out3 = run_init(&InitOptions {
+        bundle_token: token,
+        config_path: Some(cfg_path_3),
+        systemd_user_dir: Some(user_systemd_3.clone()),
+        global_systemd_user_dirs: vec![fake_global_empty, fake_etc_systemd_user.clone()],
+        skip_systemctl: true,
+        enable_zellij: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert!(!out3.installed_local_units);
+    assert_eq!(out3.global_systemd_user_dir, Some(fake_etc_systemd_user));
+    assert!(!user_systemd_3.exists());
+
+    let custom_zellij_unit =
+        render_systemd_zellij_web_service_unit_with_bin("/run/current-system/sw/bin/zellij", 8082);
+    assert!(custom_zellij_unit
+        .contains("ExecStart=/run/current-system/sw/bin/zellij web --ip 127.0.0.1 --port 8082"));
+
+    let path_non_exec = tmp.path().join("path-non-exec");
+    let path_exec = tmp.path().join("path-exec");
+    std::fs::create_dir_all(&path_non_exec).unwrap();
+    std::fs::create_dir_all(&path_exec).unwrap();
+    let non_exec_bin = path_non_exec.join("zellij");
+    let exec_bin = path_exec.join("zellij");
+    std::fs::write(&non_exec_bin, b"not executable").unwrap();
+    std::fs::set_permissions(&non_exec_bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&exec_bin, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&exec_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let joined_path = std::env::join_paths([&path_non_exec, &path_exec]).unwrap();
+    assert_eq!(
+        resolve_executable_in_path("zellij", Some(joined_path.as_os_str())),
+        Some(exec_bin.to_string_lossy().into_owned())
+    );
 }
 
 struct MockCoordinator {
@@ -1493,7 +1541,7 @@ fn test_init_existing_config_confirmation_and_force() {
         bundle_token: token_old.clone(),
         config_path: Some(cfg_path.clone()),
         systemd_user_dir: Some(systemd_dir.clone()),
-        global_systemd_user_dir: fake_global.clone(),
+        global_systemd_user_dirs: vec![fake_global.clone()],
         skip_systemctl: true,
         enable_zellij: false,
         force: false,
@@ -1529,7 +1577,7 @@ fn test_init_existing_config_confirmation_and_force() {
         bundle_token: token_new.clone(),
         config_path: Some(cfg_path.clone()),
         systemd_user_dir: Some(systemd_dir.clone()),
-        global_systemd_user_dir: fake_global.clone(),
+        global_systemd_user_dirs: vec![fake_global.clone()],
         skip_systemctl: true,
         enable_zellij: false,
         force: false,
@@ -1552,7 +1600,7 @@ fn test_init_existing_config_confirmation_and_force() {
             bundle_token: "sc1_not_valid_base64".to_string(),
             config_path: Some(cfg_path.clone()),
             systemd_user_dir: Some(systemd_dir.clone()),
-            global_systemd_user_dir: fake_global.clone(),
+            global_systemd_user_dirs: vec![fake_global.clone()],
             skip_systemctl: true,
             enable_zellij: false,
             force: false,
@@ -1573,7 +1621,7 @@ fn test_init_existing_config_confirmation_and_force() {
             bundle_token: token_new.clone(),
             config_path: Some(cfg_path.clone()),
             systemd_user_dir: Some(systemd_dir.clone()),
-            global_systemd_user_dir: fake_global.clone(),
+            global_systemd_user_dirs: vec![fake_global.clone()],
             skip_systemctl: true,
             enable_zellij: false,
             force: false,
@@ -1610,7 +1658,7 @@ fn test_init_existing_config_confirmation_and_force() {
             bundle_token: token_new.clone(),
             config_path: Some(cfg_path.clone()),
             systemd_user_dir: Some(systemd_dir.clone()),
-            global_systemd_user_dir: fake_global.clone(),
+            global_systemd_user_dirs: vec![fake_global.clone()],
             skip_systemctl: true,
             enable_zellij: false,
             force: false,
@@ -1647,7 +1695,7 @@ fn test_init_existing_config_confirmation_and_force() {
         bundle_token: token_old,
         config_path: Some(cfg_path.clone()),
         systemd_user_dir: Some(systemd_dir.clone()),
-        global_systemd_user_dir: fake_global.clone(),
+        global_systemd_user_dirs: vec![fake_global.clone()],
         skip_systemctl: true,
         enable_zellij: false,
         force: true,
@@ -1667,7 +1715,7 @@ fn test_init_existing_config_confirmation_and_force() {
             bundle_token: token_new.clone(),
             config_path: Some(cfg_path.clone()),
             systemd_user_dir: Some(systemd_dir.clone()),
-            global_systemd_user_dir: fake_global.clone(),
+            global_systemd_user_dirs: vec![fake_global.clone()],
             skip_systemctl: true,
             enable_zellij: false,
             force: false,
@@ -1690,7 +1738,7 @@ fn test_init_existing_config_confirmation_and_force() {
             bundle_token: token_new,
             config_path: Some(cfg_path.clone()),
             systemd_user_dir: Some(systemd_dir),
-            global_systemd_user_dir: fake_global,
+            global_systemd_user_dirs: vec![fake_global],
             skip_systemctl: true,
             enable_zellij: false,
             force: false,
@@ -1967,7 +2015,7 @@ fn test_legacy_v1_bundle_without_e2ee_rejected_with_upgrade_error() {
         bundle_token: token,
         config_path: Some(cfg_path.clone()),
         systemd_user_dir: Some(tmp.path().join("systemd-user")),
-        global_systemd_user_dir: tmp.path().join("global-empty"),
+        global_systemd_user_dirs: vec![tmp.path().join("global-empty")],
         skip_systemctl: true,
         enable_zellij: false,
         ..Default::default()

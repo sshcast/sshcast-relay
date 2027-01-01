@@ -156,8 +156,10 @@ async fn main() -> Result<()> {
                 if let Some(sock) = &outcome.socket_unit_path {
                     println!("  User socket unit:  {}", sock.display());
                 }
+            } else if let Some(dir) = &outcome.global_systemd_user_dir {
+                println!("  Using global systemd user units in {}/", dir.display());
             } else {
-                println!("  Using global RPM systemd user units in /usr/lib/systemd/user/");
+                println!("  Using global systemd user units");
             }
             match outcome.service_action {
                 ServiceAction::Restarted => {
